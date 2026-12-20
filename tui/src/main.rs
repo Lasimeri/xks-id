@@ -332,7 +332,7 @@ impl App {
             if self.notify {
                 let body = format!("{} new alert(s). Highest score {}: {} {}", fresh.len(), top.score, plain(top.harness.as_bytes()), plain(top.rules.as_bytes()));
                 let urgency = if top.score >= 10 { "critical" } else { "normal" };
-                let _ = Command::new("notify-send").args(["-a", "xks-id", "-u", urgency, "xks-id: possible prompt injection", &body]).spawn();
+                let _ = Command::new("notify-send").args(["-a", "xks-id", "-u", urgency, "--", "xks-id: possible prompt injection", &body]).spawn();
             }
         }
         let n = self.list_len();
@@ -359,10 +359,11 @@ impl App {
         let Some(key) = self.alert_at(self.sel).map(Alert::key) else { return };
         if self.acked.insert(key.clone()) {
             let path = self.paths.state.join("acked.txt");
+            let tmp = self.paths.state.join("acked.txt.tmp");
             let mut all = fs::read_to_string(&path).unwrap_or_default();
             all.push_str(&key);
             all.push('\n');
-            self.message = match fs::write(&path, all) {
+            self.message = match fs::write(&tmp, all).and_then(|()| fs::rename(&tmp, &path)) {
                 Ok(()) => "acknowledged".to_string(),
                 Err(e) => format!("cannot write acked.txt: {e}"),
             };

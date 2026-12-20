@@ -5,6 +5,8 @@
 #   make check            the tests
 #   make install          binaries to $(PREFIX)/bin, the service file to ~/.config/systemd/user
 #   make hook-claude-code the model notice hook into ~/.claude/settings.json (needs jq)
+#   make hook-codex       the model notice hook into ~/.codex/hooks.json (needs jq)
+#   make hook-agy         the native AGY plugin into ~/.gemini/config/plugins/xks-id
 #   make hook-omp [OMP_PROFILE=NAME]
 #                         the model notice hook into an omp profile (the default one without a name)
 #   make fetch-vectors    download the decision vectors (about 1 GB) to $(MODEL_DIR) and check them
@@ -32,7 +34,7 @@ LLAMA_INC = -isystem $(LLAMA_DIR)/src -isystem $(LLAMA_DIR)/include -isystem $(L
             -isystem $(LLAMA_DIR)/common -isystem $(LLAMA_DIR)/vendor
 LLAMA_LIB = -L$(LLAMA_BUILD)/bin -lllama-common -lllama -lggml-base -Wl,-rpath,$(LLAMA_BUILD)/bin
 
-.PHONY: all tui check install hook-claude-code hook-omp fetch-vectors install-vectors distil
+.PHONY: all tui check install hook-claude-code hook-codex hook-agy hook-omp fetch-vectors install-vectors distil
 all: out/xksid tui
 
 out/xksid: $(XKSID_SRC) $(XKSID_HDR)
@@ -61,6 +63,7 @@ check: out/xksid out/vec_test out/cal_test
 	sh tests/run.sh
 	sh tests/notify.sh
 	sh tests/stop.sh
+	sh tests/compat.sh
 
 install: all
 	install -d $(PREFIX)/bin $(UNIT_DIR)
@@ -73,6 +76,12 @@ install: all
 # (integrations/wire.sh). Neither is part of install.
 hook-claude-code:
 	sh integrations/wire.sh claude-code
+
+hook-codex:
+	sh integrations/wire.sh codex
+
+hook-agy:
+	sh integrations/wire.sh agy
 
 hook-omp:
 	sh integrations/wire.sh omp $(OMP_PROFILE)

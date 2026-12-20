@@ -5,6 +5,10 @@
 #   wire.sh claude-code [SETTINGS]   adds the entries of claude-code/hooks.json to the hooks of
 #                                    SETTINGS (default ~/.claude/settings.json), next to the hooks
 #                                    already there. The file as it was is kept beside it. Needs jq.
+#   wire.sh codex [HOOKS_JSON]       adds the entries of codex/hooks.json to HOOKS_JSON
+#                                    (default ~/.codex/hooks.json). Keeps backup. Needs jq.
+#   wire.sh agy [PLUGIN_ROOT]        installs the native AGY plugin under
+#                                    ~/.gemini/config/plugins/xks-id (or PLUGIN_ROOT).
 #   wire.sh omp [PROFILE]            installs omp/xks-id.ts and links it into the hook directory of
 #                                    the profile: ~/.omp/agent/hooks/pre for the default profile,
 #                                    ~/.omp/profiles/PROFILE/agent/hooks/pre for a named one.
@@ -40,6 +44,44 @@ wire_claude_code() {
     echo "claude-code: sessions that are already running may need /hooks opened once, or a restart"
 }
 
+wire_codex() {
+    settings=${1:-$HOME/.codex/hooks.json}
+    entries=$HERE/codex/hooks.json
+    command -v jq >/dev/null 2>&1 || die "jq is not installed: merge $entries into $settings by hand"
+    if [ ! -f "$settings" ]; then
+        mkdir -p "$(dirname "$settings")"
+        printf '{}\n' > "$settings"
+        chmod 600 "$settings"
+    fi
+    jq -e 'type == "object"' "$settings" >/dev/null 2>&1 || die "$settings is not a JSON object: nothing was changed"
+    merged=$(jq --slurpfile add "$entries" '
+        .hooks = reduce ($add[0].hooks | to_entries[]) as $e (.hooks // {};
+            if any((.[$e.key] // [])[]; any(.hooks[]?; (.command // "") | test("xksid hook")))
+            then . else .[$e.key] = ((.[$e.key] // []) + $e.value) end)' "$settings")
+    if [ "$merged" = "$(jq . "$settings")" ]; then
+        echo "codex: $settings already runs xksid hook, nothing changed"
+        return
+    fi
+    kept=$settings.before-xksid-$(date +%Y%m%d-%H%M%S)
+    cp -p "$settings" "$kept"
+    cp -p "$settings" "$settings.xksid-tmp"
+    printf '%s\n' "$merged" > "$settings.xksid-tmp"
+    mv "$settings.xksid-tmp" "$settings"
+    echo "codex: xksid hook added to PostToolUse, UserPromptSubmit and Stop in $settings"
+    echo "codex: the file as it was: $kept"
+}
+
+wire_agy() {
+    dest=${1:-$HOME/.gemini/config/plugins/xks-id}
+    install -d "$dest/scripts"
+    install -m 644 "$HERE/agy/plugin.json" "$dest/plugin.json"
+    install -m 644 "$HERE/agy/hooks.json" "$dest/hooks.json"
+    install -m 755 "$HERE/agy/scripts/xksid-agy-hook" "$dest/scripts/xksid-agy-hook"
+    echo "agy: installed plugin at $dest (PreInvocation, Stop)"
+    [ -d "$HOME/.gemini/config/plugins/xks-memory" ] \
+        || echo "agy: note: XKS-Memory AGY plugin not found under ~/.gemini/config/plugins/xks-memory"
+}
+
 wire_omp() {
     profile=${1:-}
     if [ -n "$profile" ]; then agent=$HOME/.omp/profiles/$profile/agent; else agent=$HOME/.omp/agent; fi
@@ -58,6 +100,8 @@ wire_omp() {
 
 case "${1-}" in
     claude-code) wire_claude_code "${2-}" ;;
+    codex)       wire_codex "${2-}" ;;
+    agy)         wire_agy "${2-}" ;;
     omp)         wire_omp "${2-}" ;;
-    *)           sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+    *)           sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

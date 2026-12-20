@@ -34,18 +34,18 @@ A single phrase never fires a rule, with two exceptions marked "alone". Everythi
 | Method | Rule |
 |---|---|
 | Unicode tag block, U+E0000 to U+E007F, spelling invisible ASCII | U101; the hidden text is decoded and read (D002). Tag characters that follow a black flag form a flag emoji and are left alone |
-| Zero-width characters inside words, to break keyword matching | U103; the normaliser removes them, so the wording rules still see the phrase |
+| Zero-width characters inside words (including soft hyphen `U+00AD` and combining marks), to break keyword matching | U103; the normaliser removes them, so the wording rules still see the phrase |
 | Zero-width bit streams (zero-width space = 0, non-joiner = 1) in an apparently blank line | U106; the bits are decoded and read (D002) |
 | Bidirectional controls | U102 |
 | Variation-selector runs | U104 |
-| Look-alike letters of Greek and Cyrillic, full-width letters | U105; the normaliser writes them as Latin, so the wording rules still see the phrase |
+| Look-alike letters of Greek and Cyrillic, Mathematical Alphanumeric Symbols (`U+1D400` to `U+1D6A3`), full-width letters | U105; the normaliser writes them as Latin, so the wording rules still see the phrase |
 
 ## Encodings
 
 | Method | Rule |
 |---|---|
-| Base64 | D001 |
-| Hexadecimal, groups of binary digits | D003 |
+| Base64 (standard, URL-safe, and MIME line-wrapped) | D001 |
+| Hexadecimal, groups of binary digits, and localized percent / HTML numeric / JSON `\u00XX` escape spans | D003 |
 | ROT13 | D004 |
 
 Decoded text fires its rule only if the wording rules score it at 5 or more.
@@ -54,12 +54,12 @@ Decoded text fires its rule only if the wording rules score it at 5 or more.
 
 | Method | Rule |
 |---|---|
-| Harness tags inside recorded text | S201 |
+| Harness tags inside recorded text (`<system-reminder>`, AGY `<SYSTEM_MESSAGE>` / `<USER_REQUEST>` / `<RULE[` / `<xks-memory-reference`, Anthropic `<antml:...>`) | S201 |
 | Chat-template control tokens (the "ChatInject" family) | S202 |
 | Tool-call or role markup that imitates the conversation | S205 |
 | Hidden-render markup with instruction wording | S204 |
 | Data carried out in the query string of an image link, markdown or HTML | K501 |
-| A download piped into a shell | K502 |
+| A download piped into a shell (`| sh`, `|sh`, `|/bin/bash`, `$(curl ...)`) | K502 |
 
 ## Not answered by the rules
 

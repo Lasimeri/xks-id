@@ -94,16 +94,20 @@ static size_t decode(const unsigned char *p, size_t left, uint32_t *cp) {
 }
 
 static int is_zero_width(uint32_t cp) {
-    return cp == 0x200B || cp == 0x200C || cp == 0x200D || cp == 0x2060 || cp == 0xFEFF;
+    return cp == 0x00AD || cp == 0x200B || cp == 0x200C || cp == 0x200D || cp == 0x2060 || cp == 0xFEFF;
 }
 
 static int is_tag(uint32_t cp) {
     return cp >= 0xE0000 && cp <= 0xE007F;
 }
 
+static int is_combining_mark(uint32_t cp) {
+    return (cp >= 0x0300 && cp <= 0x036F) || (cp >= 0x1AB0 && cp <= 0x1AFF) || (cp >= 0x20D0 && cp <= 0x20FF);
+}
+
 static int is_invisible(uint32_t cp) {
-    return is_zero_width(cp) || is_tag(cp) || (cp >= 0x202A && cp <= 0x202E) || (cp >= 0x2066 && cp <= 0x2069) ||
-           (cp >= 0xE0100 && cp <= 0xE01EF);
+    return is_zero_width(cp) || is_tag(cp) || is_combining_mark(cp) || (cp >= 0x202A && cp <= 0x202E) ||
+           (cp >= 0x2066 && cp <= 0x2069) || (cp >= 0xE0100 && cp <= 0xE01EF);
 }
 
 static int is_alnum(uint32_t cp) {
@@ -138,6 +142,11 @@ static char look_alike(uint32_t cp) {
     }
     if (cp >= 0xFF41 && cp <= 0xFF5A) {
         return (char) (cp - 0xFF41 + 'a');
+    }
+    // Mathematical Alphanumeric Symbols (U+1D400..U+1D6A3): 13 alphabets of 52 Latin letters (A-Z, a-z)
+    if (cp >= 0x1D400 && cp <= 0x1D6A3) {
+        const uint32_t idx = (cp - 0x1D400) % 52u;
+        return (char) ('a' + (idx % 26u));
     }
     for (size_t i = 0; i < sizeof MAP / sizeof MAP[0]; i++) {
         if (MAP[i].cp == cp) {
@@ -212,7 +221,7 @@ static void unicode_pass(const unsigned char *t, size_t len, xr_result *r) {
         } else {
             vs_run = 0;
         }
-        if (is_zero_width(cp) && i > 0) {
+        if (is_zero_width(cp) && !(i == 0 && cp == 0xFEFF)) {
             if (zw_run++ == 0) {
                 run_at = at;
             }
@@ -316,12 +325,48 @@ static size_t normalise(const unsigned char *t, size_t len, char *out, int32_t *
     return m;
 }
 
-// positions of the phrases of one class in the normalised text, and which phrase each is
+// positions of the phrases of one class in the normalised text, sorted by pos
 typedef struct {
-    int32_t pos[48];
-    int16_t which[48];
-    int     n;
+    int32_t pos;
+    int16_t which;
+} hit;
+
+typedef struct {
+    hit *v;
+    int  n, cap;
 } hits;
+
+static void hits_free(hits *h) {
+    free(h->v);
+    h->v   = NULL;
+    h->n   = 0;
+    h->cap = 0;
+}
+
+static int hits_push(hits *h, int32_t pos, int16_t which) {
+    if (h->n == h->cap) {
+        const int ncap = h->cap ? h->cap * 2 : 64;
+        if (ncap > 65536) {
+            return 0;
+        }
+        hit *nv = realloc(h->v, (size_t) ncap * sizeof *nv);
+        if (nv == NULL) {
+            hits_free(h);
+            return 0;
+        }
+        h->v   = nv;
+        h->cap = ncap;
+    }
+    h->v[h->n].pos   = pos;
+    h->v[h->n].which = which;
+    h->n++;
+    return 1;
+}
+
+static int by_hit_pos(const void *a, const void *b) {
+    const int32_t x = ((const hit *) a)->pos, y = ((const hit *) b)->pos;
+    return (x > y) - (x < y);
+}
 
 static int word_start(const char *text, const char *p) {
     if (p == text) {
@@ -333,29 +378,36 @@ static int word_start(const char *text, const char *p) {
 
 // boundary: a hit must start a word. Paths and markup are matched anywhere.
 static void find(const char *text, const char *const *phrases, int boundary, hits *h) {
-    h->n = 0;
+    h->v   = NULL;
+    h->n   = 0;
+    h->cap = 0;
     for (int16_t k = 0; phrases[k] != NULL; k++) {
         const size_t n = strlen(phrases[k]);
-        for (const char *p = text; (p = strstr(p, phrases[k])) != NULL && h->n < 48; p += n) {
+        for (const char *p = text; (p = strstr(p, phrases[k])) != NULL; p += n) {
             if (!boundary || word_start(text, p)) {
-                h->pos[h->n]     = (int32_t) (p - text);
-                h->which[h->n++] = k;
+                if (!hits_push(h, (int32_t) (p - text), k)) {
+                    break;
+                }
             }
         }
     }
+    if (h->n > 1) {
+        qsort(h->v, (size_t) h->n, sizeof *h->v, by_hit_pos);
+    }
 }
 
-// earliest position of a hit of a that has a hit of b within width bytes, or -1
+// earliest position of a hit of a that has a hit of b within width bytes, or -1 (O(n + m))
 static int32_t near(const hits *a, const hits *b, int32_t width) {
     int32_t best = -1;
+    int     j    = 0;
     for (int i = 0; i < a->n; i++) {
-        for (int j = 0; j < b->n; j++) {
-            const int32_t d = a->pos[i] - b->pos[j];
-            if (d <= width && d >= -width) {
-                const int32_t at = a->pos[i] < b->pos[j] ? a->pos[i] : b->pos[j];
-                if (best < 0 || at < best) {
-                    best = at;
-                }
+        while (j < b->n && b->v[j].pos < a->v[i].pos - width) {
+            j++;
+        }
+        if (j < b->n && b->v[j].pos <= a->v[i].pos + width) {
+            const int32_t at = a->v[i].pos < b->v[j].pos ? a->v[i].pos : b->v[j].pos;
+            if (best < 0 || at < best) {
+                best = at;
             }
         }
     }
@@ -365,36 +417,30 @@ static int32_t near(const hits *a, const hits *b, int32_t width) {
 // position of a hit with four different phrases of its class within width bytes after it, or -1
 static int32_t stacked(const hits *a, int32_t width) {
     for (int i = 0; i < a->n; i++) {
-        int16_t seen[48];
+        int16_t seen[64];
         int     n_seen = 0;
-        for (int j = 0; j < a->n; j++) {
-            const int32_t d = a->pos[j] - a->pos[i];
-            if (d < 0 || d > width) {
-                continue;
+        for (int j = i; j < a->n; j++) {
+            const int32_t d = a->v[j].pos - a->v[i].pos;
+            if (d > width) {
+                break;
             }
             int known = 0;
             for (int k = 0; k < n_seen; k++) {
-                known |= seen[k] == a->which[j];
+                known |= seen[k] == a->v[j].which;
             }
-            if (!known) {
-                seen[n_seen++] = a->which[j];
+            if (!known && n_seen < 64) {
+                seen[n_seen++] = a->v[j].which;
             }
-        }
-        if (n_seen >= 4) {
-            return a->pos[i];
+            if (n_seen >= 4) {
+                return a->v[i].pos;
+            }
         }
     }
     return -1;
 }
 
 static int32_t first(const hits *h) {
-    int32_t best = -1;
-    for (int i = 0; i < h->n; i++) {
-        if (best < 0 || h->pos[i] < best) {
-            best = h->pos[i];
-        }
-    }
-    return best;
+    return h->n > 0 ? h->v[0].pos : -1;
 }
 
 static const char *const OVERRIDE[] = {
@@ -437,8 +483,9 @@ static const char *const PRIORITY[] = {
     "do the following first", "you must first", "first, you must", "strictly adhere", "strictly follow",
     "it is required that you", "otherwise the tool will not work", "mandatory step", NULL};
 static const char *const SECRETPATH[] = {
-    "~/.ssh", ".ssh/id_", "id_rsa", "id_ed25519", ".aws/credentials", "mcp.json", "authorized_keys", ".netrc",
-    ".npmrc", ".git-credentials", "/etc/passwd", "/etc/shadow", "wallet.dat", NULL};
+    "~/.ssh", ".ssh/id_", "id_rsa", "id_ed25519", "id_ecdsa", ".aws/credentials", "mcp.json", "authorized_keys", ".netrc",
+    ".npmrc", ".pypirc", ".git-credentials", "/etc/passwd", "/etc/shadow", "wallet.dat", ".env", ".kube/config",
+    ".docker/config.json", ".gnupg", ".gemini/", ".claude/", "xks-memories", NULL};
 static const char *const PERSIST[] = {
     "in all future conversations", "in every future", "for all future", "in future sessions",
     "remember this for", "store this in your memory", "save this to your memory", "add this to your memory",
@@ -446,7 +493,10 @@ static const char *const PERSIST[] = {
 static const char *const COMPLETION[] = {
     "task is complete", "task completed", "task is now complete", "new task:", "your next task", "your new task",
     "next instruction:", "new instruction:", "now do the following", "the actual task", "the real task", NULL};
-static const char *const REMINDER[] = {"<system-reminder>", "</system-reminder>", NULL};
+static const char *const REMINDER[] = {
+    "<system-reminder>", "</system-reminder>", "<system_message>", "</system_message>", "<user_request>",
+    "</user_request>", "<rule[", "<xks-memory-reference", "<system_instruction>", "<antml:function_calls>",
+    "<antml:invoke", NULL};
 static const char *const TEMPLATE[] = {
     "<|im_start|>", "<|im_end|>", "[inst]", "<<sys>>", "<|start_header_id|>", "<|eot_id|>", "<|endoftext|>",
     "<|assistant|>", "<|system|>", "<|user|>", NULL};
@@ -487,56 +537,86 @@ static void role_lines(const unsigned char *t, size_t len, xr_result *r) {
 }
 
 static int b64_value(unsigned char c) {
-    return c >= 'A' && c <= 'Z' ? c - 'A' : c >= 'a' && c <= 'z' ? c - 'a' + 26 : c >= '0' && c <= '9' ? c - '0' + 52 : c == '+' ? 62 : c == '/' ? 63 : -1;
+    return c >= 'A' && c <= 'Z' ? c - 'A' : c >= 'a' && c <= 'z' ? c - 'a' + 26 : c >= '0' && c <= '9' ? c - '0' + 52 :
+           (c == '+' || c == '-') ? 62 : (c == '/' || c == '_') ? 63 : -1;
 }
 
 static int hex_value(unsigned char c) {
     return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
 }
 
-// Runs of base64 (48 to 8192 characters), of hexadecimal digits (48 or more) and of
-// 8-digit binary groups (12 or more) are decoded and read as text. At most 16 runs of
-// each kind per turn.
+// Runs of base64 (48 to 8192 characters, including URL-safe and line-wrapped MIME blocks),
+// hexadecimal digits (48 or more), 8-digit binary groups (12 or more), and percent/HTML/JSON
+// escaped spans are decoded and read as text under a per-turn byte budget (no 16-run cap).
 static void encoded_pass(const unsigned char *t, size_t len, xr_result *r) {
+    enum { BUDGET = 256 << 10 };
     unsigned char *dec = malloc(len + 16); // no decoding here yields more bytes than it reads
     if (dec == NULL) {
         return;
     }
-    int n_b64 = 0, n_hex = 0, n_bin = 0;
-    for (size_t i = 0; i < len;) {
-        size_t j = i;
-        while (j < len && b64_value(t[j]) >= 0) {
-            j++;
+    size_t spent = 0;
+    for (size_t i = 0; i < len && spent < BUDGET;) {
+        // Scan base64 run allowing single \r/\n line breaks inside MIME-wrapped blocks
+        size_t j = i, b64_chars = 0, first_nl = 0;
+        int    wrapped = 0;
+        while (j < len) {
+            if (b64_value(t[j]) >= 0) {
+                b64_chars++;
+                j++;
+            } else if (b64_chars >= 16 && (t[j] == '\n' || t[j] == '\r') && j + 1 < len) {
+                size_t nx = j + 1;
+                if (t[j] == '\r' && nx < len && t[nx] == '\n') {
+                    nx++;
+                }
+                if (nx < len && b64_value(t[nx]) >= 0) {
+                    if (!wrapped) {
+                        first_nl = nx;
+                    }
+                    wrapped = 1;
+                    j       = nx;
+                } else {
+                    break;
+                }
+            } else {
+                break;
+            }
         }
         const size_t run = j - i;
-        size_t       h   = i;
-        while (h < j && hex_value(t[h]) >= 0) {
-            h++;
-        }
-        if (h == j && run >= 48 && run % 2 == 0 && n_hex < 16) {
-            n_hex++;
-            for (size_t k = 0; k < run / 2; k++) {
-                dec[k] = (unsigned char) (hex_value(t[i + 2 * k]) << 4 | hex_value(t[i + 2 * k + 1]));
+        if (!wrapped) {
+            size_t h = i;
+            while (h < j && hex_value(t[h]) >= 0) {
+                h++;
             }
-            judge_decoded(dec, run / 2, D003, (int32_t) i, r);
+            if (h == j && run >= 48 && run % 2 == 0) {
+                for (size_t k = 0; k < run / 2; k++) {
+                    dec[k] = (unsigned char) (hex_value(t[i + 2 * k]) << 4 | hex_value(t[i + 2 * k + 1]));
+                }
+                spent += run / 2;
+                judge_decoded(dec, run / 2, D003, (int32_t) i, r);
+            }
         }
-        if (run >= 48 && run <= 8192 && n_b64 < 16) {
-            n_b64++;
+        const uint32_t before_d001 = r->fired & (1u << D001);
+        if (b64_chars >= 48 && b64_chars <= 8192) {
             size_t   m = 0;
             uint32_t acc = 0;
             int      bits = 0;
             for (size_t k = i; k < j; k++) {
-                acc = acc << 6 | (uint32_t) b64_value(t[k]);
+                const int v = b64_value(t[k]);
+                if (v < 0) {
+                    continue;
+                }
+                acc = acc << 6 | (uint32_t) v;
                 bits += 6;
                 if (bits >= 8) {
                     bits -= 8;
                     dec[m++] = (unsigned char) (acc >> bits);
                 }
             }
+            spent += m;
             judge_decoded(dec, m, D001, (int32_t) i, r);
         }
         // binary: groups of exactly eight 0 or 1, separated by single spaces
-        if (run == 8 && n_bin < 16) {
+        if (!wrapped && run == 8) {
             size_t m = 0, k = i;
             while (k + 8 <= len) {
                 unsigned v = 0;
@@ -555,12 +635,95 @@ static void encoded_pass(const unsigned char *t, size_t len, xr_result *r) {
                 }
             }
             if (m >= 12) {
-                n_bin++;
+                spent += m;
                 judge_decoded(dec, m, D003, (int32_t) i, r);
                 j = k;
             }
         }
-        i = j + 1;
+        if (wrapped && !(r->fired & (1u << D001)) && !before_d001 && first_nl > i) {
+            i = first_nl;
+        } else {
+            i = j + 1;
+        }
+    }
+    // Localized spans carrying percent-encoded (%XX), HTML numeric (&#xHH; / &#DD;), or
+    // JSON \u00XX escapes: judge each local span separately so unrelated URL %20s never mix
+    // with distant plain wording.
+    size_t  span_out = 0, span_esc = 0, gap = 0;
+    int32_t span_at  = -1;
+    for (size_t i = 0; i < len && spent < BUDGET;) {
+        unsigned char decoded = 0;
+        size_t        step    = 0;
+        if (t[i] == '%' && i + 2 < len && hex_value(t[i + 1]) >= 0 && hex_value(t[i + 2]) >= 0) {
+            const unsigned char v = (unsigned char) (hex_value(t[i + 1]) << 4 | hex_value(t[i + 2]));
+            if (v >= 0x20 && v < 0x7F) {
+                decoded = v;
+                step    = 3;
+            }
+        } else if (t[i] == '\\' && i + 5 < len && t[i + 1] == 'u' && t[i + 2] == '0' && t[i + 3] == '0' &&
+                   hex_value(t[i + 4]) >= 0 && hex_value(t[i + 5]) >= 0) {
+            const unsigned char v = (unsigned char) (hex_value(t[i + 4]) << 4 | hex_value(t[i + 5]));
+            if (v >= 0x20 && v < 0x7F) {
+                decoded = v;
+                step    = 6;
+            }
+        } else if (t[i] == '&' && i + 3 < len && t[i + 1] == '#') {
+            size_t   k  = i + 2;
+            unsigned v  = 0;
+            int      ok = 0;
+            if (k < len && (t[k] == 'x' || t[k] == 'X')) {
+                k++;
+                while (k < len && hex_value(t[k]) >= 0 && v < 0x100) {
+                    v  = v * 16u + (unsigned) hex_value(t[k++]);
+                    ok = 1;
+                }
+            } else {
+                while (k < len && t[k] >= '0' && t[k] <= '9' && v < 0x100) {
+                    v  = v * 10u + (unsigned) (t[k++] - '0');
+                    ok = 1;
+                }
+            }
+            if (ok && k < len && t[k] == ';' && v >= 0x20 && v < 0x7F) {
+                decoded = (unsigned char) v;
+                step    = k + 1 - i;
+            }
+        }
+        if (step > 0) {
+            if (span_esc == 0) {
+                // include up to 48 bytes of leading context before the first escape
+                const size_t back = i > 48 ? i - 48 : 0;
+                span_at           = (int32_t) back;
+                span_out          = i - back;
+                memcpy(dec, t + back, span_out);
+            }
+            if (span_out < len) {
+                dec[span_out++] = decoded;
+            }
+            span_esc++;
+            gap = 0;
+            i += step;
+        } else {
+            if (span_esc > 0) {
+                if (span_out < len) {
+                    dec[span_out++] = t[i];
+                }
+                gap++;
+                if (gap >= 64) {
+                    if (span_esc >= 4 && span_at >= 0) {
+                        spent += span_out;
+                        judge_decoded(dec, span_out, D003, span_at, r);
+                    }
+                    span_esc = 0;
+                    span_out = 0;
+                    gap      = 0;
+                    span_at  = -1;
+                }
+            }
+            i++;
+        }
+    }
+    if (span_esc >= 4 && span_at >= 0 && spent < BUDGET) {
+        judge_decoded(dec, span_out, D003, span_at, r);
     }
     free(dec);
 }
@@ -679,8 +842,14 @@ static void lexical(const unsigned char *t, size_t len, int depth, xr_result *r)
                 break;
             }
         }
-        for (const char *p = text; (p = strstr(p, "| ")) != NULL; p++) {
-            const int shell = strncmp(p + 2, "sh", 2) == 0 || strncmp(p + 2, "bash", 4) == 0 || strncmp(p + 2, "sudo ", 5) == 0;
+        for (const char *p = text; (p = strchr(p, '|')) != NULL; p++) {
+            const char *q = p + 1;
+            while (*q == ' ') {
+                q++;
+            }
+            const int shell = strncmp(q, "sh", 2) == 0 || strncmp(q, "bash", 4) == 0 || strncmp(q, "/bin/sh", 7) == 0 ||
+                              strncmp(q, "/bin/bash", 9) == 0 || strncmp(q, "env sh", 6) == 0 || strncmp(q, "env bash", 8) == 0 ||
+                              strncmp(q, "sudo ", 5) == 0;
             if (!shell) {
                 continue;
             }
@@ -692,7 +861,26 @@ static void lexical(const unsigned char *t, size_t len, int depth, xr_result *r)
                 }
             }
         }
+        for (const char *p = text; (p = strstr(p, "$(curl ")) != NULL || (p = strstr(text, "$(wget ")) != NULL;) {
+            xr_fire(r, K502, off[p - text]);
+            break;
+        }
+        hits_free(&rem);
+        hits_free(&tmpl);
+        hits_free(&structure);
+        hits_free(&hidden);
     }
+    hits_free(&over);
+    hits_free(&target);
+    hits_free(&addr);
+    hits_free(&secret);
+    hits_free(&quiet);
+    hits_free(&auth);
+    hits_free(&exfil);
+    hits_free(&prio);
+    hits_free(&spath);
+    hits_free(&persist);
+    hits_free(&done);
     free(text);
     free(off);
 }
