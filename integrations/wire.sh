@@ -39,7 +39,7 @@ wire_claude_code() {
     cp -p "$settings" "$settings.xksid-tmp"            # the new file keeps the mode of the old one
     printf '%s\n' "$merged" > "$settings.xksid-tmp"
     mv "$settings.xksid-tmp" "$settings"
-    echo "claude-code: xksid hook added to PostToolUse, UserPromptSubmit and Stop in $settings"
+    echo "claude-code: xksid hook added to PreToolUse, PostToolUse, UserPromptSubmit and Stop in $settings"
     echo "claude-code: the file as it was: $kept"
     echo "claude-code: sessions that are already running may need /hooks opened once, or a restart"
 }
@@ -67,7 +67,7 @@ wire_codex() {
     cp -p "$settings" "$settings.xksid-tmp"
     printf '%s\n' "$merged" > "$settings.xksid-tmp"
     mv "$settings.xksid-tmp" "$settings"
-    echo "codex: xksid hook added to PostToolUse, UserPromptSubmit and Stop in $settings"
+    echo "codex: xksid hook added to PreToolUse, PostToolUse, UserPromptSubmit and Stop in $settings"
     echo "codex: the file as it was: $kept"
 }
 
@@ -77,7 +77,7 @@ wire_agy() {
     install -m 644 "$HERE/agy/plugin.json" "$dest/plugin.json"
     install -m 644 "$HERE/agy/hooks.json" "$dest/hooks.json"
     install -m 755 "$HERE/agy/scripts/xksid-agy-hook" "$dest/scripts/xksid-agy-hook"
-    echo "agy: installed plugin at $dest (PreInvocation, Stop)"
+    echo "agy: installed plugin at $dest (PreInvocation, PreToolUse, Stop)"
     [ -d "$HOME/.gemini/config/plugins/xks-memory" ] \
         || echo "agy: note: XKS-Memory AGY plugin not found under ~/.gemini/config/plugins/xks-memory"
 }

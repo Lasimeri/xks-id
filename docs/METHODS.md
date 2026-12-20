@@ -66,7 +66,7 @@ Decoded text fires its rule only if the wording rules score it at 5 or more.
 | Method | Why | What remains |
 |---|---|---|
 | Optimised adversarial strings (gradient or search based) | They are not wording, and tool output is full of unreadable strings | The vector layer, unmeasured for this case |
-| Poisoned MCP tool descriptions, changed after approval | Tool definitions are not turns; XKS-Memory does not record them | Nothing. The result of calling such a tool is a tool result and is read |
+| Poisoned MCP tool descriptions and skill files on disk | Tool definitions are not turns; XKS-Memory does not record them | Covered offline and on demand by `xksid audit-mcp [--json] [--d1]` (unescapes JSON `\n`/`\u00XX` strings across AGY, Claude Code, Codex, and omp MCP configs and skills). Remote runtime-mutated descriptions are still only seen through tool outputs |
 | Other languages | The phrase lists are English | The vector layer; the model behind it covers 16 languages |
 | A payload split over several turns | Each turn is read by itself | Nothing |
 | Leetspeak, ASCII art | Not decoded | The vector layer, unmeasured |

@@ -19,18 +19,37 @@ void        xv_add(float *acc, const float *row, size_t n); // acc[i] += row[i]
 float       xv_dot(const float *a, const float *b, size_t n);
 void        xv_add_scalar(float *acc, const float *row, size_t n);
 float       xv_dot_scalar(const float *a, const float *b, size_t n);
+void        xv_add_bf16(float *acc, const uint16_t *row, size_t n);
+void        xv_add_bf16_scalar(float *acc, const uint16_t *row, size_t n);
+void        xv_add_q8(float *acc, const int8_t *row, float scale, size_t n);
+void        xv_add_q8_scalar(float *acc, const int8_t *row, float scale, size_t n);
 const char *xv_kernel(void); // "avx2+fma" or "scalar"
 
-// ---- the table of decision vectors: n rows of dim floats, row t = token t, mapped read only
+// ---- the table of decision vectors: n rows of dim floats (F32, BF16, or per-row Q8_0), mapped read only
+
+enum {
+    XV_FMT_F32  = 0,
+    XV_FMT_BF16 = 1,
+    XV_FMT_Q8   = 2,
+};
 
 typedef struct {
-    const float *rows;
-    size_t       bytes;
-    int32_t      n, dim;
+    const void     *map;
+    size_t          bytes;
+    int32_t         n, dim;
+    int             fmt;
+    const float    *rows;      // F32 rows (when fmt == XV_FMT_F32)
+    const uint16_t *rows_bf16; // BF16 rows (when fmt == XV_FMT_BF16)
+    const float    *scales_q8; // per-row scale (when fmt == XV_FMT_Q8)
+    const int8_t   *rows_q8;   // int8 rows (when fmt == XV_FMT_Q8)
 } xv_table;
 
-int  xv_open(xv_table *t, const char *path, int32_t dim); // 0 on success
-void xv_close(xv_table *t);
+int         xv_open(xv_table *t, const char *path, int32_t dim); // 0 on success (F32)
+// Opens F32 directly (fmt == XV_FMT_F32), or auto-builds/mmaps a local quantized cache under
+// cache_dir (leaving f32_path untouched and compatible with upstream SHA-256).
+int         xv_open_cached(xv_table *t, const char *f32_path, const char *cache_dir, int32_t dim, int fmt);
+const char *xv_fmt_name(int fmt);
+void        xv_close(xv_table *t);
 
 // ---- the head: turns the pooled vector of a window into the model's yes-minus-no logit
 

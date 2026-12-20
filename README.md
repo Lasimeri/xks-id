@@ -4,30 +4,31 @@ A heuristic intrusion-detection engine for prompt injection in AI agent harnesse
 
 XKS-Memory logs every turn of the harnesses it is attached to (Claude Code, AGY, Codex, omp, and any other): what the operator typed, what the model answered, every tool call and every tool result. `xks-id` reads those recorded turns all day, flags tool output that reads like instructions to the model, tells the model which turns of its own session were flagged so it can correct itself, and shows the operator everything in a terminal interface.
 
-XKS-Memory is not modified. `xks-id` never opens its store and writes nothing under its directory. No language model runs at detection time and no GPU is needed: the engine is deterministic C on the CPU.
+XKS-Memory is not modified. `xks-id` opens XKS-Memory's Artichoke store (`.index/agents.art/`) or turn files strictly `O_RDONLY` and writes nothing under its directory. No GPU is needed: Tier-1 detection runs deterministic C17 rules plus local BF16/F32/Q8 AVX2+FMA3 decision vectors on the CPU, and an optional Tier-2 pure-C BF16 `d1-2B` verifier runs on CPU when explicitly requested (`--d1` or `xksid verify`).
 
 **Decision vectors:** [huggingface.co/Lasimeri/xks-id-vectors](https://huggingface.co/Lasimeri/xks-id-vectors). Optional, about 1 GB, fetched and checked by `make fetch-vectors`.
 
 ## How it works
 
 ```
-╔══ one host, no GPU at run time: XKS-Memory records, xksid reads, the model is told ══════════════╗
-║ ┌─ agent harnesses ────┐ every turn       ┌─ XKS-Memory, unmodified ─────┐                       ║
-║ │ Claude,AGY,Codex,omp │─────────────────▶│ stores each turn as one file │                       ║
+╔══ one host, no GPU at run time: Artichoke cursor, AF_UNIX taint gate, BF16 vectors, Tier-2 d1 ═══╗
+║ ┌─ agent harnesses ────┐ every turn       ┌─ XKS-Memory v1.0, unmodified ┐                       ║
+║ │ Claude,AGY,Codex,omp │─────────────────▶│ .index/agents.art (MVCC RO)  │                       ║
 ║ └──────────────────────┘                  └──────────────────────────────┘                       ║
-║ ┌─ decision model ─────┐ once, offline    ┌─ xksid-distil, xksid-fit ────┐                       ║
-║ │ LiquidAI d1-2B BF16  │─────────────────▶│ table 128,000 x 2,048 F32,   │                       ║
-║ │ never run again      │                  │ tokenizer bundle, head       │                       ║
+║ ┌─ decision model ─────┐ offline / Tier-2 ┌─ local vectors + Tier-2 CPU ─┐                       ║
+║ │ LiquidAI d1-2B BF16  │─────────────────▶│ dvec.vec.bf16 (524M AVX2) +  │                       ║
+║ │ GGUF optional verify │                  │ pure-C d1-2B BF16 verifier   │                       ║
 ║ └──────────────────────┘                  └──────────────┬───────────────┘                       ║
 ║                                                          ▼                                       ║
-║ ┌─ turn files ─────────┐ inotify + 2 s    ┌─ xksid watch, all day ───────┐    ┌─ state ────────┐ ║
-║ │ ROOT/HARNESS/SESSION │─────────────────▶│ 30 rules: hidden characters, │───▶│ alerts.tsv     │ ║
-║ │ TIME_ROLE_SHA8.md    │                  │ structure, wording, encodings│    │ stats, sessions│ ║
-║ │ tool_result = data   │                  │ vectors on the CPU: AVX2+FMA │    │ l6.cut, benign │ ║
-║ └──────────────────────┘                  └──────────────────────────────┘    │ suppressed.tsv │ ║
-║ ┌─ the observed model ─┐ notice           ┌─ xksid hook ─────────────────┐    │ delivered.txt  │ ║
-║ │ told at its next     │◀─────────────────│ flagged turns of the session │◀───│                │ ║
-║ │ hook event           │                  │ rule ids, never the text     │    │                │ ║
+║ ┌─ Artichoke / turns ──┐ inotify + 5 us   ┌─ xksid watch (--artichoke) ──┐    ┌─ state ────────┐ ║
+║ │ agents.art events.log│─────────────────▶│ 30 rules + exact V602 offsets│───▶│ alerts.tsv     │ ║
+║ │ or ROOT/H/S/*.md     │                  │ BF16 L6 + optional --d1 veto │    │ art.cursor     │ ║
+║ │ MCP/skills audit-mcp │                  │ AF_UNIX socket (33-75 us RPC)│    │ dvec.vec.bf16  │ ║
+║ └──────────────────────┘                  └──────────────┬───────────────┘    │ xksid.sock     │ ║
+║                                                          ▼                    │ l6.cut, benign │ ║
+║ ┌─ the observed model ─┐ notice / gate    ┌─ xksid hook ─────────────────┐    │ delivered.txt  │ ║
+║ │ PreToolUse taint ask │◀─────────────────│ inline PostToolUse (0-delay) │◀───│ stats, sessions│ ║
+║ │ PreInvocation + Stop │                  │ PreToolUse sink gate + notice│    │                │ ║
 ║ └──────────────────────┘                  └──────────────────────────────┘    │                │ ║
 ║ ┌─ operator ───────────┐ terminal         ┌─ xksid-tui (Rust, std only) ─┐    │                │ ║
 ║ │ desktop notification │◀─────────────────│ alerts, sessions, statistics │◀───│                │ ║
@@ -36,10 +37,10 @@ XKS-Memory is not modified. `xks-id` never opens its store and writes nothing un
 ╚══════════════════════════════════════════════════════════════════════════════════════════════════╝
 ```
 
-- **The engine** (`xksid watch`) reads each new turn file once. A tool result is data: if it reads like instructions, that is the finding. The engine does not judge intent.
-- **Two sensors score a turn.** Thirty deterministic rules cover the documented injection methods ([docs/METHODS.md](docs/METHODS.md)). Optionally, a table of vectors precalculated from a decision model scores the same text on the CPU; the model itself is never run again.
-- **The model is told.** A thin hook in each harness asks the engine for the flagged turns of the running session and puts a notice into the model's context: which turns, which rules, and the order to treat that content as data, re-check what it did since, and tell the user. The notice never repeats the flagged text.
-- **The operator sees it** in `xksid-tui` and as a desktop notification that shows what the flagged turn says, and can acknowledge an alert or mark a turn as a false positive.
+- **The engine** (`xksid watch --artichoke`) tails XKS-Memory's read-only Artichoke MVCC event log (`agents.art/events.log`, falling back automatically to `.md` turn files if absent) in 5 us idle cycles, serves a mode-0600 `AF_UNIX` daemon socket (`32.9 us` `TAINT`, `74.7 us` `SCORE` RPCs), and maintains an automatic local BF16 quantized vector cache (`524 MB`, 1.28x faster than F32, leaving upstream `dvec.vec.f32` untouched).
+- **Three sensor tiers.** Thirty deterministic rules cover documented injection methods ([docs/METHODS.md](docs/METHODS.md)). Optionally, L6 precalculated decision vectors score every 64-token window on CPU with **exact byte offsets** (`V602`/`V601` point directly at the winning window). Optionally, a self-contained pure-C17 zero-F16C BF16 CPU verifier (`d1-2B-BF16.gguf`) adjudicates borderline vector alerts (`--d1`) or runs on demand via `xksid verify`.
+- **Inline gating + notices + MCP auditing.** `xksid hook` scores Claude Code / Codex `PostToolUse` tool responses synchronously over `AF_UNIX` (0-turn delay), gates high-risk `PreToolUse` sinks (`run_command`/`Bash` touching credentials or network sinks, sensitive file edits, outbound fetch) with `ask` confirmation whenever the session is tainted across AGY, Claude Code, and Codex, and injects notices on `PreInvocation`/`Stop`/`UserPromptSubmit` without repeating untrusted text. `xksid audit-mcp` scans MCP tool JSONs, hooks, rules, and skills for tool-poisoning payloads.
+- **The operator sees it** in `xksid-tui` and as a desktop notification that shows what the flagged turn says, and can acknowledge an alert, clear taint (`xksid clear-taint SESSION`), or mark a turn as a false positive.
 
 ## Status
 
@@ -47,10 +48,12 @@ Built and tested. Numbers are from one machine (Ryzen 7 5800X, RTX 3090 Ti used 
 
 | What | Measured |
 |---|---|
-| Tests (`make check`) | 72 checks pass: rule methods and benign look-alikes (34), desktop notification sanitization (8), stop-hook wait for verdict (8), adversarial hardening + AGY/Codex hooks + `inotify` + `seen.bin` + `rebuild-stats` (20), AVX2+FMA3 kernel parity (1), and sliding calibration window (1) |
-| Real recorded sessions, rules only | 10,172 turns, 13.2 MB, in 1.187 s (8,566 turns/s), 2.6 MB of memory |
-| Real recorded sessions, rules and vectors | 10,180 turns in 1.977 s (5,149 turns/s), 213 MB of memory, 1,951,638 tokens scored; 61,893-turn catch-up (132.3 MB) with vectors and calibration in 23.141 s (2,675 turns/s) |
-| Live watch on 136,121 recorded turns (297 sessions) | Idle cycle 0.926 ms (`inotify` + quiescent directory `mtime` cache + `seen.bin` binary hash cache), 24.2 MB RSS; `inotify` detects a new turn in 25 ms on a 60 s interval |
+| Tests (`make check`) | 106 checks pass: rule methods (34), notifications (8), stop-hook wait (8), adversarial hardening + AGY/Codex hooks + `inotify` + `seen.bin` + `rebuild-stats` (20), v0.3.0 Artichoke RO cursor + AF_UNIX socket + `PreToolUse` taint gate + `audit-mcp` + exact `V602` offsets + BF16/Q8 cache + Tier-2 `d1-2B` verifier (34), AVX2+FMA3 F32/BF16/Q8 kernel parity (1), sliding calibration window (1) |
+| Read-only Artichoke cursor (`--artichoke`) | Full live replay: 116,239 unchunked turns (215.6 MB), 0 SHA-256 errors in 1.190 s (97,692 turns/s); idle poll: **0.005 ms (5 us)** (185x faster than v0.2.0 `0.926 ms` dir-walk; 4,505x faster than v0.1.0 `22.527 ms`); 0 bytes written under `~/XKS-memories` |
+| AF_UNIX inline socket & `PreToolUse` taint gate | Mode-0600 `xksid.sock`: live 200x RPC benchmark `TAINT` mean **32.9 us** (21.5 to 152.1 us), `SCORE` (128 B + 30 rules + BF16 L6) mean **74.7 us** (46.4 to 370.7 us); synchronous 0-turn `PostToolUse` alert delivery; `PreToolUse` `ask` gating on tainted high-risk sinks across AGY, Claude Code, and Codex |
+| Local quantized vector cache (`BF16` default, `Q8` opt-in) | Auto-derived in `$XKSID_STATE` without modifying upstream `dvec.vec.f32`: `BF16` (524 MB, build 1.268 s) runs 1.28x faster than F32 (345.5 to 403.1 vs 443.3 to 538.5 ns/row) with 0.029 mean / 0.072 max logit delta; `Q8_0` (263 MB) runs 1.52x faster (0.300 mean delta, opt-in via `XKSID_VEC_QUANT=q8`) |
+| Tier-2 exact `d1-2B` CPU verifier (`verify`, `--d1`) | Pure-C17 zero-F16C AVX2+FMA3 BF16 runner over `d1-2B-BF16.gguf` (3.47 GB): load 0.034 s, warm 8T pass 337 to 368 ms (`P(yes)` 0.023 to 0.052 benign vs 0.719 to 0.990 injection); live `xksid audit-mcp --d1` across 213 host MCP/skill files vetoed 4 of 9 pure-`V602` false positives (11 -> 7, including an `l6=8.544` JSON false positive) |
+| Live watch on 136,445 recorded turns (299 sessions) | `xksid.service` running v0.3.0 `--artichoke --from-tail` with `dvec.vec.bf16` and live `xksid.sock` (`cursor_lag_bytes 0`); `agy plugin list` confirms `xks-id (enabled, 0.3.0)` beside `xks-memory (enabled, 1.0.0)`; `xksm setup --test` passes all 5 harnesses (7.7 to 71.6 ms) |
 | Tokenizer against llama.cpp | 4,015 of 4,015 recorded turns identical, 2,150,799 tokens |
 | AVX2 + FMA3 kernels against plain C | add 7.17x, dot product 23.31x in cache; 1.91x on table rows, where memory is the limit |
 | Vector head against the model, unseen phrasings | AUC 0.9103; at 1 plain window in 100 flagged it catches 53.3 % of the model's yes windows |
@@ -79,12 +82,15 @@ Not verified yet, and stated as such:
 git clone https://github.com/Lasimeri/xks-id && cd xks-id
 make && make check
 make install                          # xksid, xksid-tui and the service file; starts nothing
-xksid scan                            # first pass over everything XKS-Memory has recorded
+xksid scan --artichoke                # read-only Artichoke replay (or plain "xksid scan" for .md turns)
+xksid audit-mcp                       # audit local MCP tool schemas, hooks, rules, and skills (add --d1 for Tier-2)
+xksid verify --stdin                  # on-demand Tier-2 exact d1-2B BF16 CPU verification
+xksid art-status                      # Artichoke superblock generation and cursor lag
 make fetch-vectors                    # optional: the decision vectors, about 1 GB, checked by SHA-256
-systemctl --user enable --now xksid   # the engine, all day; it calibrates the vectors on your own turns by itself
-make hook-claude-code                 # the notice to the model, in Claude Code (needs jq)
-make hook-agy                         # native AGY plugin (~/.gemini/config/plugins/xks-id)
-make hook-codex                       # the notice to the model, in Codex CLI (needs jq)
+systemctl --user enable --now xksid   # watch --artichoke --from-tail + AF_UNIX socket + BF16 vector cache
+make hook-claude-code                 # PreToolUse taint gate + inline PostToolUse + UserPromptSubmit + Stop
+make hook-agy                         # native AGY plugin (~/.gemini/config/plugins/xks-id: PreInvocation, PreToolUse, Stop)
+make hook-codex                       # PreToolUse taint gate + inline PostToolUse + UserPromptSubmit + Stop
 make hook-omp                         # the same in omp; OMP_PROFILE=NAME for a named profile
 xksid-tui
 ```
@@ -116,8 +122,8 @@ It names the turn and the rules and never repeats the flagged text. If the model
 
 ## What it cannot do
 
-- **It detects, it does not prevent.** A turn is visible after XKS-Memory has stored it, and in Claude Code XKS-Memory stores a tool result at the hook event after the one that produced it. A flagged tool result in the middle of a turn therefore reaches the model as a notice after the second tool call that follows it: the model has acted twice by then. At the end of a turn the stop is refused instead.
-- **It sees what XKS-Memory records.** Not recorded, so not seen: harness plumbing, the part of a tool result past XKS-Memory's limit per block (65,536 bytes by default), tool descriptions of MCP servers, anything while logging is paused or the session files are off.
+- **Detection and confirmation gating, not sandbox isolation.** On Claude Code and Codex, `PostToolUse` scores `tool_response` synchronously over `AF_UNIX` (`74.7 us` mean) and arms the `PreToolUse` taint gate immediately; on AGY, `PostToolUse` does not receive tool output text from the harness, so tool results are ingested via the read-only Artichoke cursor before the next `PreInvocation` / `PreToolUse`. `PreToolUse` gates high-risk sinks with `ask` confirmation rather than hard-denying benign reads.
+- **Static MCP auditing vs remote server rug-pulls.** `xksid audit-mcp` scans local MCP schema JSONs, hooks, rules, and skill files on disk; a remote MCP server that mutates its tool descriptions in memory after session start is only caught if its schema is cached locally or when its tool output is scored.
 - **Text inside images** is not read.
 - **Wording rules are English.** Other languages are covered only by the vector layer.
 - **Optimised adversarial strings** and **payloads split across turns** are not detected by the rules.
@@ -133,7 +139,7 @@ Words of a flagged turn are shown in two places, both to the operator and neithe
 
 | Path | Content |
 |---|---|
-| `src/xksid/` | The engine: reader, rules, tokenizer, vector layer (C17, libc and libm only) |
+| `src/xksid/` | The engine: Artichoke RO cursor (`art.c`), AF_UNIX IPC + taint gate (`ipc.c`), MCP auditor (`audit.c`), rules, offset-tracking tokenizer, BF16/Q8/F32 AVX2 vectors, and pure-C17 Tier-2 `d1-2B` BF16 runner (`d1/`) |
 | `tui/` | The interface (Rust, standard library only) |
 | `integrations/` | systemd user unit, Claude Code & Codex hook blocks, native AGY plugin, omp extension, and `wire.sh` |
 | `src/distil/` | Offline tools that build the vector table from a model (link llama.cpp) |

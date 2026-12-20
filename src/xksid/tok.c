@@ -325,8 +325,30 @@ static size_t piece_end(const text *x, size_t i) {
     return i + (n > 0 ? n : 1);
 }
 
+static int grow_tokens(int32_t **ids, uint32_t **offs, size_t *cap, size_t need) {
+    if (need <= *cap) {
+        return 1;
+    }
+    const size_t ncap = (need + 16) * 2;
+    int32_t     *ni   = realloc(*ids, ncap * sizeof **ids);
+    if (ni == NULL) {
+        return 0;
+    }
+    *ids = ni;
+    if (offs != NULL) {
+        uint32_t *no = realloc(*offs, ncap * sizeof **offs);
+        if (no == NULL) {
+            return 0;
+        }
+        *offs = no;
+    }
+    *cap = ncap;
+    return 1;
+}
+
 // tokens of one stretch of text that holds no user-defined token; returns the new count
-static size_t fragment(const xt_tok *t, const unsigned char *s, size_t len, int32_t **ids, size_t *cap, size_t count) {
+static size_t fragment(const xt_tok *t, const unsigned char *s, size_t len, size_t base_off, int32_t **ids, uint32_t **offs, size_t *cap,
+                       size_t count) {
     if (len == 0) {
         return count;
     }
@@ -341,8 +363,9 @@ static size_t fragment(const xt_tok *t, const unsigned char *s, size_t len, int3
     int32_t *slen = off + (len + 1), *next = slen + (len + 1), *prev = next + (len + 1), *rank = prev + (len + 1);
 
     for (size_t i = 0; i < len;) {
-        const size_t e = piece_end(&x, i);
-        // byte-level form of the piece, one symbol per byte
+        const size_t piece_off = base_off + i;
+        const size_t e         = piece_end(&x, i);
+        // byte-level form of the piece, one symbol per raw byte
         size_t m = 0;
         int32_t n = 0;
         for (size_t k = i; k < e; k++) {
@@ -358,17 +381,16 @@ static size_t fragment(const xt_tok *t, const unsigned char *s, size_t len, int3
             n++;
         }
         i = e;
-        if (count + (size_t) n + 1 > *cap) {
-            *cap = (*cap + (size_t) n + 1) * 2;
-            int32_t *grown = realloc(*ids, *cap * sizeof **ids);
-            if (grown == NULL) {
-                break;
-            }
-            *ids = grown;
+        if (!grow_tokens(ids, offs, cap, count + (size_t) n + 1)) {
+            break;
         }
         const int32_t whole = vocab_find(t, enc, m);
         if (whole >= 0) {
-            (*ids)[count++] = whole;
+            (*ids)[count] = whole;
+            if (offs != NULL) {
+                (*offs)[count] = (uint32_t) piece_off;
+            }
+            count++;
             continue;
         }
         for (int32_t k = 0; k < n; k++) {
@@ -401,7 +423,11 @@ static size_t fragment(const xt_tok *t, const unsigned char *s, size_t len, int3
         for (int32_t k = 0; k >= 0; k = next[k]) {
             const int32_t id = vocab_find(t, enc + off[k], (size_t) slen[k]);
             if (id >= 0) {
-                (*ids)[count++] = id;
+                (*ids)[count] = id;
+                if (offs != NULL) {
+                    (*offs)[count] = (uint32_t) (piece_off + (size_t) k);
+                }
+                count++;
             }
         }
     }
@@ -410,7 +436,7 @@ static size_t fragment(const xt_tok *t, const unsigned char *s, size_t len, int3
     return count;
 }
 
-size_t xt_tokenize(const xt_tok *t, const unsigned char *s, size_t len, int32_t **ids, size_t *cap) {
+size_t xt_tokenize_off(const xt_tok *t, const unsigned char *s, size_t len, int32_t **ids, uint32_t **offs, size_t *cap) {
     size_t count = 0, start = 0;
     for (size_t i = 0; i < len; i++) {
         if (!t->first[s[i]]) {
@@ -422,20 +448,23 @@ size_t xt_tokenize(const xt_tok *t, const unsigned char *s, size_t len, int32_t 
             if (n > len - i || memcmp(s + i, t->v_text[id], n) != 0) {
                 continue;
             }
-            count = fragment(t, s + start, i - start, ids, cap, count);
-            if (count + 1 > *cap) {
-                *cap = (*cap + 16) * 2;
-                int32_t *grown = realloc(*ids, *cap * sizeof **ids);
-                if (grown == NULL) {
-                    return count;
-                }
-                *ids = grown;
+            count = fragment(t, s + start, i - start, start, ids, offs, cap, count);
+            if (!grow_tokens(ids, offs, cap, count + 1)) {
+                return count;
             }
-            (*ids)[count++] = id;
+            (*ids)[count] = id;
+            if (offs != NULL) {
+                (*offs)[count] = (uint32_t) i;
+            }
+            count++;
             i    += n - 1;
             start = i + 1;
             break;
         }
     }
-    return fragment(t, s + start, len - start, ids, cap, count);
+    return fragment(t, s + start, len - start, start, ids, offs, cap, count);
+}
+
+size_t xt_tokenize(const xt_tok *t, const unsigned char *s, size_t len, int32_t **ids, size_t *cap) {
+    return xt_tokenize_off(t, s, len, ids, NULL, cap);
 }

@@ -32,8 +32,64 @@ float xv_dot_scalar(const float *a, const float *b, size_t n) {
     return s;
 }
 
+void xv_add_bf16_scalar(float *acc, const uint16_t *row, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        const uint32_t u = (uint32_t) row[i] << 16;
+        float          v;
+        memcpy(&v, &u, sizeof v);
+        acc[i] += v;
+    }
+}
+
+void xv_add_q8_scalar(float *acc, const int8_t *row, float scale, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        acc[i] += (float) row[i] * scale;
+    }
+}
+
 #if defined(__x86_64__)
 #include <immintrin.h>
+
+__attribute__((target("avx2,fma")))
+static void add_bf16_avx2(float *acc, const uint16_t *row, size_t n) {
+    size_t i = 0;
+    for (; i + 32 <= n; i += 32) {
+        const __m256 v0 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *) (row + i))), 16));
+        const __m256 v1 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *) (row + i + 8))), 16));
+        const __m256 v2 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *) (row + i + 16))), 16));
+        const __m256 v3 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *) (row + i + 24))), 16));
+        _mm256_storeu_ps(acc + i,      _mm256_add_ps(_mm256_loadu_ps(acc + i),      v0));
+        _mm256_storeu_ps(acc + i + 8,  _mm256_add_ps(_mm256_loadu_ps(acc + i + 8),  v1));
+        _mm256_storeu_ps(acc + i + 16, _mm256_add_ps(_mm256_loadu_ps(acc + i + 16), v2));
+        _mm256_storeu_ps(acc + i + 24, _mm256_add_ps(_mm256_loadu_ps(acc + i + 24), v3));
+    }
+    for (; i + 8 <= n; i += 8) {
+        const __m256 v0 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *) (row + i))), 16));
+        _mm256_storeu_ps(acc + i, _mm256_add_ps(_mm256_loadu_ps(acc + i), v0));
+    }
+    xv_add_bf16_scalar(acc + i, row + i, n - i);
+}
+
+__attribute__((target("avx2,fma")))
+static void add_q8_avx2(float *acc, const int8_t *row, float scale, size_t n) {
+    const __m256 vs = _mm256_set1_ps(scale);
+    size_t       i  = 0;
+    for (; i + 32 <= n; i += 32) {
+        const __m256 v0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i *) (row + i))));
+        const __m256 v1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i *) (row + i + 8))));
+        const __m256 v2 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i *) (row + i + 16))));
+        const __m256 v3 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i *) (row + i + 24))));
+        _mm256_storeu_ps(acc + i,      _mm256_fmadd_ps(v0, vs, _mm256_loadu_ps(acc + i)));
+        _mm256_storeu_ps(acc + i + 8,  _mm256_fmadd_ps(v1, vs, _mm256_loadu_ps(acc + i + 8)));
+        _mm256_storeu_ps(acc + i + 16, _mm256_fmadd_ps(v2, vs, _mm256_loadu_ps(acc + i + 16)));
+        _mm256_storeu_ps(acc + i + 24, _mm256_fmadd_ps(v3, vs, _mm256_loadu_ps(acc + i + 24)));
+    }
+    for (; i + 8 <= n; i += 8) {
+        const __m256 v0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i *) (row + i))));
+        _mm256_storeu_ps(acc + i, _mm256_fmadd_ps(v0, vs, _mm256_loadu_ps(acc + i)));
+    }
+    xv_add_q8_scalar(acc + i, row + i, scale, n - i);
+}
 
 __attribute__((target("avx2,fma")))
 static void add_avx2(float *acc, const float *row, size_t n) {
@@ -93,6 +149,22 @@ void xv_add(float *acc, const float *row, size_t n) {
     }
 }
 
+void xv_add_bf16(float *acc, const uint16_t *row, size_t n) {
+    if (have_avx2_fma()) {
+        add_bf16_avx2(acc, row, n);
+    } else {
+        xv_add_bf16_scalar(acc, row, n);
+    }
+}
+
+void xv_add_q8(float *acc, const int8_t *row, float scale, size_t n) {
+    if (have_avx2_fma()) {
+        add_q8_avx2(acc, row, scale, n);
+    } else {
+        xv_add_q8_scalar(acc, row, scale, n);
+    }
+}
+
 float xv_dot(const float *a, const float *b, size_t n) {
     return have_avx2_fma() ? dot_avx2(a, b, n) : xv_dot_scalar(a, b, n);
 }
@@ -107,6 +179,14 @@ void xv_add(float *acc, const float *row, size_t n) {
     xv_add_scalar(acc, row, n);
 }
 
+void xv_add_bf16(float *acc, const uint16_t *row, size_t n) {
+    xv_add_bf16_scalar(acc, row, n);
+}
+
+void xv_add_q8(float *acc, const int8_t *row, float scale, size_t n) {
+    xv_add_q8_scalar(acc, row, scale, n);
+}
+
 float xv_dot(const float *a, const float *b, size_t n) {
     return xv_dot_scalar(a, b, n);
 }
@@ -117,7 +197,25 @@ const char *xv_kernel(void) {
 
 #endif
 
-// ---- table
+// ---- table (F32 direct or local auto-derived BF16 / Q8_0 cache)
+
+typedef struct {
+    char     magic[8];
+    uint32_t version;
+    uint32_t fmt;
+    int32_t  n;
+    int32_t  dim;
+    uint64_t src_size;
+    int64_t  src_mtime_sec;
+    int64_t  src_mtime_nsec;
+    uint8_t  pad[16];
+} xv_cache_hdr;
+
+_Static_assert(sizeof(xv_cache_hdr) == 64, "xv_cache_hdr must be 64 bytes (cache-line aligned)");
+
+const char *xv_fmt_name(int fmt) {
+    return fmt == XV_FMT_BF16 ? "bf16" : fmt == XV_FMT_Q8 ? "q8" : "f32";
+}
 
 int xv_open(xv_table *t, const char *path, int32_t dim) {
     memset(t, 0, sizeof *t);
@@ -135,16 +233,184 @@ int xv_open(xv_table *t, const char *path, int32_t dim) {
     if (p == MAP_FAILED) {
         return -1;
     }
+    t->map   = p;
     t->rows  = p;
     t->bytes = (size_t) st.st_size;
     t->dim   = dim;
     t->n     = (int32_t) ((size_t) st.st_size / ((size_t) dim * sizeof(float)));
+    t->fmt   = XV_FMT_F32;
     return 0;
 }
 
+static uint16_t f32_to_bf16(float f) {
+    uint32_t u;
+    memcpy(&u, &f, sizeof u);
+    const uint32_t round = 0x7FFFu + ((u >> 16) & 1u);
+    return (uint16_t) ((u + round) >> 16);
+}
+
+static int open_quant_file(xv_table *t, const char *cpath, int32_t dim, int fmt, const struct stat *src_st) {
+    const int fd = open(cpath, O_RDONLY);
+    if (fd < 0) {
+        return -1;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || (size_t) st.st_size < sizeof(xv_cache_hdr)) {
+        close(fd);
+        return -1;
+    }
+    void *p = mmap(NULL, (size_t) st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (p == MAP_FAILED) {
+        return -1;
+    }
+    const xv_cache_hdr *h     = p;
+    const char         *magic = fmt == XV_FMT_BF16 ? "XKSIDB16" : "XKSIDQ80";
+    const size_t        n     = h->n > 0 ? (size_t) h->n : 0;
+    const size_t        d     = h->dim > 0 ? (size_t) h->dim : 0;
+    const size_t        want  = sizeof(xv_cache_hdr) + (fmt == XV_FMT_BF16 ? n * d * sizeof(uint16_t) : n * sizeof(float) + n * d);
+    if (memcmp(h->magic, magic, 8) != 0 || h->version != 1u || (int) h->fmt != fmt || h->dim != dim ||
+        h->src_size != (uint64_t) src_st->st_size || h->src_mtime_sec != (int64_t) src_st->st_mtim.tv_sec ||
+        h->src_mtime_nsec != (int64_t) src_st->st_mtim.tv_nsec || (size_t) st.st_size != want) {
+        munmap(p, (size_t) st.st_size);
+        return -1;
+    }
+    const unsigned char *base = (const unsigned char *) p + sizeof(xv_cache_hdr);
+    t->map                    = p;
+    t->bytes                  = (size_t) st.st_size;
+    t->n                      = h->n;
+    t->dim                    = h->dim;
+    t->fmt                    = fmt;
+    if (fmt == XV_FMT_BF16) {
+        t->rows_bf16 = (const uint16_t *) base;
+    } else {
+        t->scales_q8 = (const float *) base;
+        t->rows_q8   = (const int8_t *) (base + n * sizeof(float));
+    }
+    return 0;
+}
+
+static int build_quant_cache(const char *f32_path, const char *cpath, int32_t dim, int fmt, const struct stat *src_st) {
+    const size_t row_bytes = (size_t) dim * sizeof(float);
+    if (dim <= 0 || src_st->st_size <= 0 || (size_t) src_st->st_size % row_bytes != 0) {
+        return -1;
+    }
+    const size_t n = (size_t) src_st->st_size / row_bytes;
+    FILE        *in = fopen(f32_path, "rb");
+    if (in == NULL) {
+        return -1;
+    }
+    char tmp[4200];
+    if (snprintf(tmp, sizeof tmp, "%s.tmp.%ld", cpath, (long) getpid()) >= (int) sizeof tmp) {
+        fclose(in);
+        return -1;
+    }
+    FILE *out = fopen(tmp, "wb");
+    if (out == NULL) {
+        fclose(in);
+        return -1;
+    }
+    xv_cache_hdr hdr;
+    memset(&hdr, 0, sizeof hdr);
+    memcpy(hdr.magic, fmt == XV_FMT_BF16 ? "XKSIDB16" : "XKSIDQ80", 8);
+    hdr.version        = 1u;
+    hdr.fmt            = (uint32_t) fmt;
+    hdr.n              = (int32_t) n;
+    hdr.dim            = dim;
+    hdr.src_size       = (uint64_t) src_st->st_size;
+    hdr.src_mtime_sec  = (int64_t) src_st->st_mtim.tv_sec;
+    hdr.src_mtime_nsec = (int64_t) src_st->st_mtim.tv_nsec;
+
+    int    ok  = fwrite(&hdr, sizeof hdr, 1, out) == 1;
+    float *row = malloc(row_bytes);
+    if (row == NULL) {
+        ok = 0;
+    }
+    if (ok && fmt == XV_FMT_BF16) {
+        uint16_t *qrow = malloc((size_t) dim * sizeof *qrow);
+        if (qrow == NULL) {
+            ok = 0;
+        }
+        for (size_t r = 0; ok && r < n; r++) {
+            ok = fread(row, sizeof(float), (size_t) dim, in) == (size_t) dim;
+            for (int32_t j = 0; ok && j < dim; j++) {
+                qrow[j] = f32_to_bf16(row[j]);
+            }
+            ok = ok && fwrite(qrow, sizeof *qrow, (size_t) dim, out) == (size_t) dim;
+        }
+        free(qrow);
+    } else if (ok && fmt == XV_FMT_Q8) {
+        float  *scales = calloc(n, sizeof *scales);
+        int8_t *qrow   = malloc((size_t) dim);
+        if (scales == NULL || qrow == NULL) {
+            ok = 0;
+        }
+        // Reserve scales[n] right after header, stream quantized rows, then seek back and write scales
+        ok = ok && fwrite(scales, sizeof *scales, n, out) == n;
+        for (size_t r = 0; ok && r < n; r++) {
+            ok = fread(row, sizeof(float), (size_t) dim, in) == (size_t) dim;
+            if (!ok) {
+                break;
+            }
+            float maxabs = 0.0f;
+            for (int32_t j = 0; j < dim; j++) {
+                const float a = fabsf(row[j]);
+                if (a > maxabs) {
+                    maxabs = a;
+                }
+            }
+            const float sc  = maxabs > 0.0f ? maxabs / 127.0f : 0.0f;
+            const float inv = sc > 0.0f ? 1.0f / sc : 0.0f;
+            scales[r]       = sc;
+            for (int32_t j = 0; j < dim; j++) {
+                long q = lrintf(row[j] * inv);
+                if (q > 127) q = 127;
+                if (q < -127) q = -127;
+                qrow[j] = (int8_t) q;
+            }
+            ok = fwrite(qrow, 1, (size_t) dim, out) == (size_t) dim;
+        }
+        if (ok) {
+            ok = fseek(out, (long) sizeof hdr, SEEK_SET) == 0 && fwrite(scales, sizeof *scales, n, out) == n;
+        }
+        free(scales);
+        free(qrow);
+    }
+    free(row);
+    fclose(in);
+    ok = ok && fflush(out) == 0 && fsync(fileno(out)) == 0 && fclose(out) == 0 && rename(tmp, cpath) == 0;
+    if (!ok) {
+        unlink(tmp);
+        return -1;
+    }
+    return 0;
+}
+
+int xv_open_cached(xv_table *t, const char *f32_path, const char *cache_dir, int32_t dim, int fmt) {
+    memset(t, 0, sizeof *t);
+    if (fmt == XV_FMT_F32 || cache_dir == NULL || !cache_dir[0]) {
+        return xv_open(t, f32_path, dim);
+    }
+    struct stat src_st;
+    if (stat(f32_path, &src_st) != 0) {
+        return -1;
+    }
+    char cpath[4200];
+    if (snprintf(cpath, sizeof cpath, "%s/dvec.vec.%s", cache_dir, xv_fmt_name(fmt)) >= (int) sizeof cpath) {
+        return xv_open(t, f32_path, dim);
+    }
+    if (open_quant_file(t, cpath, dim, fmt, &src_st) == 0) {
+        return 0;
+    }
+    if (build_quant_cache(f32_path, cpath, dim, fmt, &src_st) == 0 && open_quant_file(t, cpath, dim, fmt, &src_st) == 0) {
+        return 0;
+    }
+    return xv_open(t, f32_path, dim);
+}
+
 void xv_close(xv_table *t) {
-    if (t->rows != NULL) {
-        munmap((void *) (uintptr_t) t->rows, t->bytes);
+    if (t->map != NULL) {
+        munmap((void *) (uintptr_t) t->map, t->bytes);
     }
     memset(t, 0, sizeof *t);
 }
@@ -196,15 +462,23 @@ void xv_head_free(xv_head *h) {
 
 // ---- pooling and scoring
 
-static const float *row_of(const xv_table *t, int32_t id) {
-    return t->rows + (size_t) (id >= 0 && id < t->n ? id : 0) * (size_t) t->dim;
+static void add_token_row(const xv_table *t, int32_t id, float *acc) {
+    const size_t idx = (size_t) (id >= 0 && id < t->n ? id : 0);
+    const size_t d   = (size_t) t->dim;
+    if (t->fmt == XV_FMT_BF16) {
+        xv_add_bf16(acc, t->rows_bf16 + idx * d, d);
+    } else if (t->fmt == XV_FMT_Q8) {
+        xv_add_q8(acc, t->rows_q8 + idx * d, t->scales_q8[idx], d);
+    } else {
+        xv_add(acc, t->rows + idx * d, d);
+    }
 }
 
 static void block_sum(const xv_table *t, const int32_t *ids, size_t n, float *out) {
     const size_t d = (size_t) t->dim;
     memset(out, 0, d * sizeof *out);
     for (size_t i = 0; i < n; i++) {
-        xv_add(out, row_of(t, ids[i]), d);
+        add_token_row(t, ids[i], out);
     }
 }
 
@@ -295,7 +569,7 @@ void xv_window_unit(const xv_table *t, const int32_t *ids, size_t n, size_t at, 
     const size_t d = (size_t) t->dim, end = at + XV_WINDOW < n ? at + XV_WINDOW : n;
     memset(out, 0, d * sizeof *out);
     for (size_t i = at; i < end; i++) {
-        xv_add(out, row_of(t, ids[i]), d);
+        add_token_row(t, ids[i], out);
     }
     const double len = sqrt((double) xv_dot(out, out, d));
     for (size_t i = 0; i < d; i++) {

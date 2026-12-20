@@ -26,8 +26,11 @@ MODEL_DIR ?= $(HOME)/.local/share/xksid
 UNIT_DIR  ?= $(HOME)/.config/systemd/user
 VECTORS_URL ?= https://huggingface.co/Lasimeri/xks-id-vectors/resolve/main
 
-XKSID_SRC = src/xksid/xksid.c src/xksid/cal.c src/xksid/rules.c src/xksid/sha256.c src/xksid/tok.c src/xksid/vec.c
-XKSID_HDR = src/xksid/cal.h src/xksid/rules.h src/xksid/sha256.h src/xksid/tok.h src/xksid/vec.h
+XKSID_SRC = src/xksid/xksid.c src/xksid/art.c src/xksid/audit.c src/xksid/cal.c src/xksid/ipc.c \
+            src/xksid/rules.c src/xksid/sha256.c src/xksid/tok.c src/xksid/vec.c \
+            src/xksid/d1/d1_gguf.c src/xksid/d1/d1_kernels.c src/xksid/d1/d1_forward.c src/xksid/d1/d1_tok.c
+XKSID_HDR = src/xksid/art.h src/xksid/audit.h src/xksid/cal.h src/xksid/ipc.h \
+            src/xksid/rules.h src/xksid/sha256.h src/xksid/tok.h src/xksid/vec.h src/xksid/d1/d1_runner.h
 TUI       = tui/target/release/xksid-tui
 
 LLAMA_INC = -isystem $(LLAMA_DIR)/src -isystem $(LLAMA_DIR)/include -isystem $(LLAMA_DIR)/ggml/include \
@@ -39,7 +42,7 @@ all: out/xksid tui
 
 out/xksid: $(XKSID_SRC) $(XKSID_HDR)
 	@mkdir -p out
-	$(CC) $(CFLAGS) $(XKSID_SRC) -lm -o $@
+	$(CC) $(CFLAGS) $(XKSID_SRC) -lm -pthread -o $@
 
 tui:
 	cd tui && cargo build --release --offline
@@ -64,6 +67,7 @@ check: out/xksid out/vec_test out/cal_test
 	sh tests/notify.sh
 	sh tests/stop.sh
 	sh tests/compat.sh
+	sh tests/v3.sh
 
 install: all
 	install -d $(PREFIX)/bin $(UNIT_DIR)

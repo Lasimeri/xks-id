@@ -61,20 +61,47 @@ static double time_dot(dot_fn f, const float *a, const float *b, size_t d, size_
 
 int main(int argc, char **argv) {
     enum { MAXN = 2100 };
-    static float a[MAXN], b[MAXN], x[MAXN], y[MAXN];
+    static float    a[MAXN], b[MAXN], x[MAXN], y[MAXN];
+    static uint16_t b16[MAXN];
+    static int8_t   bq8[MAXN];
     int    fails = 0;
-    double worst_dot = 0.0;
+    double worst_dot = 0.0, worst_q8 = 0.0;
     for (size_t n = 0; n <= MAXN; n += n < 70 ? 1 : 29) {
         for (size_t i = 0; i < n; i++) {
             a[i] = rnd();
             b[i] = rnd() * 40.0f;
             x[i] = y[i] = rnd();
+            uint32_t u;
+            memcpy(&u, &b[i], sizeof u);
+            b16[i] = (uint16_t) (u >> 16);
+            long q = lrintf(a[i] * 127.0f);
+            bq8[i] = (int8_t) (q > 127 ? 127 : q < -127 ? -127 : q);
         }
         xv_add(x, b, n);
         xv_add_scalar(y, b, n);
         if (memcmp(x, y, n * sizeof *x) != 0) {
             printf("FAIL  add differs from the scalar form at n = %zu\n", n);
             fails++;
+        }
+        for (size_t i = 0; i < n; i++) x[i] = y[i] = a[i];
+        xv_add_bf16(x, b16, n);
+        xv_add_bf16_scalar(y, b16, n);
+        if (memcmp(x, y, n * sizeof *x) != 0) {
+            printf("FAIL  bf16 add differs from the scalar form at n = %zu\n", n);
+            fails++;
+        }
+        for (size_t i = 0; i < n; i++) x[i] = y[i] = a[i];
+        const float sc = 0.3125f;
+        xv_add_q8(x, bq8, sc, n);
+        xv_add_q8_scalar(y, bq8, sc, n);
+        for (size_t i = 0; i < n; i++) {
+            const double d = fabs((double) x[i] - (double) y[i]);
+            if (d > worst_q8) worst_q8 = d;
+            if (d > 1e-5) {
+                printf("FAIL  q8 add differs from scalar at n = %zu i = %zu: %.9g vs %.9g\n", n, i, (double) x[i], (double) y[i]);
+                fails++;
+                break;
+            }
         }
         const double got = (double) xv_dot(a, b, n), want = (double) xv_dot_scalar(a, b, n);
         double mag = 0.0;
@@ -88,7 +115,8 @@ int main(int argc, char **argv) {
             fails++;
         }
     }
-    printf("%s  kernel %s: add bit-identical to scalar, dot worst relative difference %.3e\n", fails ? "FAIL" : "ok  ", xv_kernel(), worst_dot);
+    printf("%s  kernel %s: f32/bf16 add bit-identical to scalar, q8 max diff %.3e, dot worst rel diff %.3e\n", fails ? "FAIL" : "ok  ", xv_kernel(),
+           worst_q8, worst_dot);
     if (argc < 2 || strcmp(argv[1], "bench") != 0) {
         return fails != 0;
     }

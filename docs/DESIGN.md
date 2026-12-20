@@ -26,7 +26,7 @@ The cost of sitting here: a turn is seen after it is stored. The engine cannot b
 
 | Part | Language | Role |
 |---|---|---|
-| `xksid` | C17, libc and libm | `scan`, `watch`, `status`, `rules`, `calibrate`, `rebuild-stats`, `feedback`, `hook` |
+| `xksid` | C17, libc, libm, libpthread | `scan`, `watch`, `status`, `art-status`, `score`, `verify`, `audit-mcp`, `clear-taint`, `rules`, `calibrate`, `rebuild-stats`, `feedback`, `hook` |
 | `xksid-tui` | Rust, standard library | Reads the state files, runs `xksid` for every action |
 | `integrations/` | unit file, JSON, shell, TypeScript | The service; the hooks for Claude Code, AGY, Codex, and omp |
 | `xksid-distil`, `xksid-tokpack`, `xksid-fit` | C++ and C | Offline: build the vector files from a model ([VECTORS.md](VECTORS.md)) |
@@ -46,6 +46,9 @@ State, in `$XKSID_STATE`, else `$XDG_STATE_HOME/xksid`, else `~/.local/state/xks
 | `suppressed.tsv` | Turns held under the cut only by that feedback, with the logit they had |
 | `delivered.txt` | Alerts the model has been told about |
 | `acked.txt` | Alerts the operator acknowledged (written by the interface) |
+| `art.cursor` | 40-byte atomic cursor (`XKSART01`: `events_off`, `last_src_id`, `last_mem_id`, `last_gen`) for read-only Artichoke tailing |
+| `dvec.vec.bf16` / `.q8` | Auto-derived local quantized L6 vector cache (keyed to source F32 size+mtime; leaves upstream `dvec.vec.f32` untouched) |
+| `xksid.sock` | Mode-0600 local `AF_UNIX` daemon socket (`PING`, `SCORE`, `TAINT`, `CLEAR`) served directly inside the `watch` `poll()` loop |
 | `lock` | Held by a scanning process; a second scanner exits with code 3. Holds the process id of a running `xksid watch`, which the stop hook wakes |
 
 No file of the state holds text from a turn.
@@ -154,6 +157,6 @@ Listed in the README and, per method, in [METHODS.md](METHODS.md). The structura
 | Interface, installed | Every view and the detail on the live state; acknowledge and feedback on a copy of the state |
 | Feedback | One turn marked on the copy, then all recorded sessions scanned again: 43 windows set aside, the marked turn loses rule V602 and still alerts through its wording rules, it is listed in `suppressed.tsv`; scan time unchanged (1.285 to 1.475 s with feedback, 1.452 to 1.456 s without, warm) |
 | v0.2.0 hardening, AGY/Codex hooks, `inotify`, `seen.bin`, `rebuild-stats` | `make check` (`tests/compat.sh`, 20 checks): 55-hit keyword padding, 18-run base64 padding + MIME wrap, `U+00AD`, Mathematical Bold Unicode, localized `%XX` spans, AGY tag + `|sh` + `.env`, nested `tool_response` JSON spoofing immunity, AGY `PostToolUse`/`PreInvocation`/`Stop` strict protojson, `inotify` detection in 25 ms on a 60 s interval, `rebuild-stats` restoration |
-| Live XKS-Memory v1.0.0 parity (2026-12-20) | 250/250 newest `.md` turns across `agy`, `claude-code`, `codex`, `omp`, `polybius` match whole-file SHA-256; `xksid rebuild-stats` restored 197 sessions / 73,400 turns in 0.179 s; 61,893-turn catch-up (132.3 MB) ran in 23.141 s (2,675 turns/s with L6 vectors); `xksid.service` active on 136,121 turns (297 sessions) with 0.926 ms idle cycle and 24.2 MB RSS; `xksm setup --test` passed all 5 harnesses (7.6 to 61.9 ms); AGY `xks-id` plugin verified live delivering `PreInvocation` notices beside `<xks-memory-reference>` |
+| v0.3.0 Read-Only Artichoke MVCC cursor, AF_UNIX taint gate, MCP auditor, exact `V602` offsets, BF16/Q8 cache, Tier-2 `d1-2B` CPU verifier (2026-12-20) | `make check` (`tests/v3.sh`, 34 checks, 106/106 total): Artichoke RO replay on live `agents.art` (`116,239` turns, `215.6 MB`, `0` SHA mismatches in `1.190 s` = `97,692 turns/s`; idle poll `0.005 ms` = `5 us`, `0` bytes written under `XKSM_HOME`); live `AF_UNIX` 200x RPC benchmark (`TAINT` `32.9 us` mean, `SCORE` 128 B + L6 `74.7 us` mean); `BF16` local cache (`524 MB`, `1.28x` faster than F32, `0.029` mean / `0.072` max logit delta vs `Q8_0` `0.300` mean); pure-`V602` alerts emit exact winning window byte offset (`>= 0`, not `-1`); pure-C17 zero-F16C `d1-2B-BF16.gguf` CPU verifier (`0.034 s` open, `337` to `368 ms` warm 8T, benign `P(yes)=0.023..0.052` vs injection `0.719..0.990`); live `xksid audit-mcp --d1` across `213` host files vetoed `4/9` pure-`V602` false positives (`11 -> 7`); `xksid.service` running v0.3.0 `--artichoke --from-tail` (`PID 3572033`, `cursor_lag_bytes 0`, `xksid.sock` live) with AGY `xks-id 0.3.0` + `xksm setup --test` `5/5 PASS` |
 
 Not verified: the hooks in a subagent of Claude Code or in an omp profile other than the one tested; `xksid watch` as a service over days; any hardware other than the machine above; an x86-64 CPU without AVX2 (the plain C path is tested only through the reference functions).

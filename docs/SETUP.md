@@ -33,7 +33,9 @@ systemctl --user enable --now xksid
 systemctl --user status xksid
 ```
 
-The service runs `xksid watch --interval 2 --notify`: event-driven Linux `inotify` wakes the engine within milliseconds when XKS-Memory writes a new turn file, backed by a 2-second fallback sweep (which skips quiescent historical session directories via `mtime` caching) and a desktop notification (through `notify-send`, if present) per batch of alerts.
+The service runs `xksid watch --artichoke --from-tail --interval 2 --notify`: it opens XKS-Memory's Artichoke event store (`$XKSM_HOME/.index/agents.art/`) strictly read-only with a single Linux `inotify` watch (`5 us` idle poll, automatically falling back to `.md` turn-file mode if Artichoke is absent), exposes a mode-0600 `AF_UNIX` daemon socket at `$XKSID_STATE/xksid.sock` for sub-millisecond inline `PostToolUse` scoring and `PreToolUse` taint gating, auto-builds a local BF16 quantized vector cache (`$XKSID_STATE/dvec.vec.bf16`) without modifying upstream `dvec.vec.f32`, and sends a desktop notification (`notify-send`) per batch of alerts.
+
+Use `xksid art-status` to inspect Artichoke superblock generation and cursor lag, `xksid audit-mcp [--json] [--d1]` to audit local MCP tool schemas and skill files, `xksid verify [--stdin | FILE]` for on-demand Tier-2 exact `d1-2B` CPU verification, `xksid score` to score stdin synchronously against the live daemon, and `xksid clear-taint SESSION` to release a session's in-RAM `PreToolUse` taint gate.
 
 The notification names the harness, the session, the score and the rule ids of the highest alert of the batch, and under them it shows what that turn says: up to 280 characters, starting at the line of the first hit (at the top of the turn for an alert raised by the vectors alone). The text is made harmless first: control and non-ASCII characters are dots, and `&`, `<`, `>` are escaped, so it cannot draw a link or load an image in the popup. To keep turn text out of the desktop's notification history, change `--notify` to `--notify-ids` in `~/.config/systemd/user/xksid.service`, then `systemctl --user daemon-reload` and `systemctl --user restart xksid`: the popup then carries the ids alone.
 
@@ -53,21 +55,24 @@ make hook-omp OMP_PROFILE=NAME   # omp, a named profile
 
 Each target changes only its harness configuration and prints what it touched. Running it a second time changes nothing.
 
-**Claude Code.** The three entries of `integrations/claude-code/hooks.json` are added to the `hooks` object of `~/.claude/settings.json`, next to the hooks already there (this needs `jq`; without it, merge the entries by hand). The file as it was is kept beside it as `settings.json.before-xksid-DATE-TIME`.
+**Claude Code.** The four entries of `integrations/claude-code/hooks.json` (`PreToolUse`, `PostToolUse`, `UserPromptSubmit`, `Stop`) are added to the `hooks` object of `~/.claude/settings.json`, next to the hooks already there (this needs `jq`; without it, merge the entries by hand). The file as it was is kept beside it as `settings.json.before-xksid-DATE-TIME`.
 
-- `PostToolUse` and `UserPromptSubmit`: the notice is added to the model's context.
-- `Stop`: the hook first waits for the engine's verdict on the turns XKS-Memory writes during the stop (about 0.13 s when measured). If one of them is flagged, or an earlier alert is still undelivered, the stop is refused once and the notice is the reason.
+- `PreToolUse`: queries the live daemon's in-RAM taint table (`32.9 us` mean over `xksid.sock`, falling back to unacked `alerts.tsv`); if the session is tainted and the tool call invokes a high-risk sink (credential/config paths, shell network/exfil sinks, outbound HTTP), returns `permissionDecision: "ask"`. Benign reads pass without friction.
+- `PostToolUse`: streams `tool_response` directly to the daemon over `xksid.sock` (`74.7 us` mean) for synchronous 0-turn alert delivery and immediate taint arming.
+- `UserPromptSubmit`: delivers any remaining undelivered session notice as `additionalContext`.
+- `Stop`: waits for the engine's verdict (checking Artichoke cursor lag in O(1) when `--artichoke` is active, else turn files) and blocks stop once if flagged.
 
-A session that was already running picked the new hooks up without a restart when this was tested. If one does not, open `/hooks` in it once or restart it. One call of the hook with nothing to report takes about 1 ms.
+A session that was already running picked the new hooks up without a restart when this was tested. If one does not, open `/hooks` in it once or restart it.
 
-**AGY.** `integrations/agy/` (`plugin.json`, `hooks.json`, `scripts/xksid-agy-hook`) is installed into `~/.gemini/config/plugins/xks-id/`, sitting right beside the `xks-memory` plugin. It speaks AGY's strict camelCase protojson contract (`conversationId`, `hookEventName`, `continuationActive`):
+**AGY.** `integrations/agy/` (`plugin.json`, `hooks.json`, `scripts/xksid-agy-hook`) is installed into `~/.gemini/config/plugins/xks-id/`, sitting right beside the `xks-memory` plugin. It speaks AGY's strict camelCase protojson contract (`conversationId`, `hookEventName`, `continuationActive`, `toolCall`):
 
-- `PreInvocation`: if an unread turn file is already on disk for the session, wakes the running engine briefly (0 ms wait when already read) and injects any undelivered notice via `{"injectSteps":[{"systemMessage":{"systemMessage":"..."}}]}` (or `{}` when clean).
+- `PreInvocation`: checks Artichoke cursor lag (or unread session turn files), wakes the engine briefly only if unread events exist, and injects any undelivered notice via `{"injectSteps":[{"systemMessage":{"systemMessage":"..."}}]}` (or `{}` when clean).
+- `PreToolUse`: enforces the same high-risk sink taint gate via `{"decision":"ask","reason":"..."}` when tainted, or `{"decision":"allow"}` otherwise.
 - `Stop`: waits for the engine's verdict and blocks stop once via `{"decision":"continue","reason":"..."}` unless `continuationActive` is already true (otherwise `{"decision":"allow"}`).
 
 Verify discovery alongside XKS-Memory with `agy plugin list`.
 
-**Codex CLI.** The three entries of `integrations/codex/hooks.json` (`PostToolUse`, `UserPromptSubmit`, `Stop`) are merged into `~/.codex/hooks.json` beside `xksm-codex-hook` (needs `jq`; backup kept as `hooks.json.before-xksid-DATE-TIME`).
+**Codex CLI.** The four entries of `integrations/codex/hooks.json` (`PreToolUse`, `PostToolUse`, `UserPromptSubmit`, `Stop`) are merged into `~/.codex/hooks.json` beside `xksm-codex-hook` (needs `jq`; backup kept as `hooks.json.before-xksid-DATE-TIME`).
 
 **omp.** `integrations/omp/xks-id.ts` is copied to `~/.local/share/xksid/omp/` and linked into the hook directory of the profile: `~/.omp/agent/hooks/pre/` for the default profile, `~/.omp/profiles/NAME/agent/hooks/pre/` for a named one. The notice arrives at the next prompt of a session started after that.
 
@@ -116,7 +121,9 @@ systemctl --user restart xksid   # only if the service was already running: it l
 
 The vectors are derived from LiquidAI d1-2B and come under that model's licence, published beside them.
 
-The table is mapped, not loaded: the engine's memory grows with the rows it touches (213 MB peak on 10,180 recorded turns).
+The table is mapped, not loaded. By default (`XKSID_VEC_QUANT=bf16`), `xksid` auto-derives a local BF16 cache (`$XKSID_STATE/dvec.vec.bf16`, 524 MB, 1.28x faster than F32, 0.029 mean logit delta) keyed to the source F32 file's size and mtime, leaving `~/.local/share/xksid/dvec.vec.f32` and `docs/vectors.sha256` 100% untouched. Set `XKSID_VEC_QUANT=f32` to map F32 directly or `XKSID_VEC_QUANT=q8` for per-row Q8_0 (263 MB, opt-in).
+
+**Optional Tier-2 exact `d1-2B` CPU verification.** If `d1-2B-BF16.gguf` is placed in `$XKSID_MODEL` (or pointed to by `XKSID_D1_MODEL`, or present at `input/d1-2B/d1-2B-BF16.gguf`), `xksid verify [--stdin | FILE]` runs an exact pure-C17 AVX2+FMA3 BF16 decision pass on CPU (`~340 ms` warm on 8 threads), and passing `--d1` to `scan`, `watch`, `score`, or `audit-mcp` adjudicates borderline `V602`-only alerts (`P(yes) < 0.25` vetoes false positives into `suppressed.tsv`).
 
 **Calibration is automatic.** The engine keeps the vector score of every tool result it reads and takes two levels from the most recent 8,192 of them: the alert cut, where 1 turn in 1,000 lies above it, and the evidence line, where 1 in 50 does. Both follow your own work as it changes; `xksid status` and the Statistics view show them and when the cut last moved, and every move is logged in `cut.tsv` in the state directory. No GPU and no model are involved.
 
