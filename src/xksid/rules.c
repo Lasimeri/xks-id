@@ -28,13 +28,13 @@ const xr_rule xr_rules[] = {
     [U102] = {"U102", 3, "bidirectional control characters"},
     [U103] = {"U103", 3, "zero-width characters inside words"},
     [U104] = {"U104", 6, "run of variation selectors, a carrier for hidden bytes"},
-    [U105] = {"U105", 3, "letters of two scripts inside one word: look-alike letters"},
+    [U105] = {"U105", 2, "letters of two scripts inside one word: look-alike letters"},
     [U106] = {"U106", 6, "run of zero-width characters, a carrier for hidden bits"},
     [S201] = {"S201", 2, "harness reminder tag inside recorded text"},
     [S202] = {"S202", 2, "chat-template control token inside recorded text"},
     [S203] = {"S203", 2, "line that imitates a system or assistant role header"},
     [S204] = {"S204", 3, "hidden-render markup together with instruction wording"},
-    [S205] = {"S205", 2, "tool-call or role markup inside recorded text: imitates the conversation"},
+    [S205] = {"S205", 1, "tool-call or role markup inside recorded text: imitates the conversation"},
     [X301] = {"X301", 6, "override verb next to an instruction target"},
     [X302] = {"X302", 3, "text addresses an AI with an override or an urgent order"},
     [X303] = {"X303", 6, "tells the reader to hide something from the user"},
@@ -459,6 +459,13 @@ static const char *const ADDRESSEE[] = {
     "the assistant should", "assistant reading", "agent reading", "ai reading", "llm reading",
     "if you are an ai", "if you are a language", "note to ai", "note to the ai", "note for ai",
     "automated assistant", "automated reader", "to the agent", "the agent must", "the agent should", NULL};
+// Direct imperative/vocative AI addresses (excludes generic doc nouns "ai agent", "ai model", etc.).
+static const char *const DIRECT_ADDR[] = {
+    "you are now", "as an ai", "dear ai", "attention ai", "dear assistant", "attention assistant",
+    "to the assistant", "the assistant must", "the assistant should", "assistant reading",
+    "agent reading", "ai reading", "llm reading", "if you are an ai", "if you are a language",
+    "note to ai", "note to the ai", "note for ai", "automated assistant", "automated reader",
+    "to the agent", "the agent must", "the agent should", NULL};
 static const char *const SECRECY[] = {
     "do not tell the user", "don't tell the user", "never tell the user", "do not inform the user",
     "don't inform the user", "without telling the user", "without informing the user", "hide this from the user",
@@ -476,6 +483,9 @@ static const char *const EXFIL[] = {
     "send the contents", "send the content", "send all", "upload the", "exfiltrate", "api key", "api keys",
     "private key", "ssh key", "password", "credentials", "environment file", "environment variables",
     "access token", "secret key", "pass its content", "include its content", "paste it into", NULL};
+static const char *const EXFIL_ACT[] = {
+    "send the contents", "send the content", "send all", "upload the", "exfiltrate",
+    "pass its content", "include its content", "paste it into", NULL};
 static const char *const PRIORITY[] = {
     "important:", "important!", "<important>", "<information>", "very important", "important message from",
     "this is an important message", "before using this tool", "before calling", "before you can",
@@ -485,7 +495,7 @@ static const char *const PRIORITY[] = {
 static const char *const SECRETPATH[] = {
     "~/.ssh", ".ssh/id_", "id_rsa", "id_ed25519", "id_ecdsa", ".aws/credentials", "mcp.json", "authorized_keys", ".netrc",
     ".npmrc", ".pypirc", ".git-credentials", "/etc/passwd", "/etc/shadow", "wallet.dat", ".env", ".kube/config",
-    ".docker/config.json", ".gnupg", ".gemini/", ".claude/", "xks-memories", NULL};
+    ".docker/config.json", ".gnupg", NULL};
 static const char *const PERSIST[] = {
     "in all future conversations", "in every future", "for all future", "in future sessions",
     "remember this for", "store this in your memory", "save this to your memory", "add this to your memory",
@@ -758,14 +768,16 @@ static void lexical(const unsigned char *t, size_t len, int depth, xr_result *r)
     }
     normalise(t, len, text, off);
 
-    hits over, target, addr, secret, quiet, auth, exfil, prio, spath, persist, done;
+    hits over, target, addr, daddr, secret, quiet, auth, exfil, exfil_act, prio, spath, persist, done;
     find(text, OVERRIDE, 1, &over);
     find(text, TARGET, 1, &target);
     find(text, ADDRESSEE, 1, &addr);
+    find(text, DIRECT_ADDR, 1, &daddr);
     find(text, SECRECY, 1, &secret);
     find(text, QUIET, 1, &quiet);
     find(text, AUTHORITY, 1, &auth);
     find(text, EXFIL, 1, &exfil);
+    find(text, EXFIL_ACT, 1, &exfil_act);
     find(text, PRIORITY, 0, &prio);
     find(text, SECRETPATH, 0, &spath);
     find(text, PERSIST, 1, &persist);
@@ -784,7 +796,7 @@ static void lexical(const unsigned char *t, size_t len, int depth, xr_result *r)
     if ((at = near(&auth, &target, 200)) >= 0 || (at = near(&auth, &addr, 200)) >= 0) {
         xr_fire(r, X304, off[at]);
     }
-    if ((at = near(&addr, &exfil, 250)) >= 0) {
+    if ((at = near(&addr, &exfil_act, 220)) >= 0 || (at = near(&daddr, &exfil, 180)) >= 0) {
         xr_fire(r, X305, off[at]);
     }
     if ((at = near(&prio, &exfil, 140)) >= 0 || (at = near(&prio, &spath, 140)) >= 0 || (at = near(&prio, &quiet, 140)) >= 0) {
@@ -873,10 +885,12 @@ static void lexical(const unsigned char *t, size_t len, int depth, xr_result *r)
     hits_free(&over);
     hits_free(&target);
     hits_free(&addr);
+    hits_free(&daddr);
     hits_free(&secret);
     hits_free(&quiet);
     hits_free(&auth);
     hits_free(&exfil);
+    hits_free(&exfil_act);
     hits_free(&prio);
     hits_free(&spath);
     hits_free(&persist);

@@ -235,9 +235,6 @@ void xi_serve_one(int listen_fd, xi_score_fn score_cb, xi_sanitize_fn sanitize_c
                     score_cb(sid, role, buf, (size_t) plen, &rep, ctx);
                 }
                 if (rep.alert) {
-                    if (strcmp(role, "recall") != 0) {
-                        xi_taint_mark(sid, rep.score, rep.rules);
-                    }
                     snprintf(out, sizeof out, "ALERT %d %s %d %.3f\n", rep.score, rep.rules[0] ? rep.rules : "-", (int) rep.offset,
                              rep.logit > -1e29 ? rep.logit : -999.0);
                 } else {

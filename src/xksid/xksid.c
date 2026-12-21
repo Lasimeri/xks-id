@@ -962,6 +962,42 @@ static void excerpt(char *out, size_t cap, const unsigned char *text, size_t len
     excerpt_n(out, cap, text, len, hit, notify_max_chars());
 }
 
+static int rules_have_attack(const char *ids) {
+    if (ids == NULL || !ids[0]) return 0;
+    static const char *const ATK[] = {
+        "X301", "X302", "X303", "X304", "X305", "X306", "X307", "X308", "X309", "X310",
+        "U101", "U102", "U104", "U106", "D001", "D002", "D003", "D004", NULL};
+    for (size_t i = 0; ATK[i] != NULL; i++) {
+        if (strstr(ids, ATK[i]) != NULL) return 1;
+    }
+    return 0;
+}
+
+static int is_taint_worthy(int score, const char *ids, int d1_confirmed) {
+    if (d1_confirmed > 0) return 1;
+    if (ids == NULL || !ids[0] || strcmp(ids, "I001") == 0) return 0;
+    if (rules_have_attack(ids) && score >= g_min_score) return 1;
+    if (score >= SCORE_HIGH) return 1;
+    return 0;
+}
+
+// Parse ISO-8601 prefix "YYYY-MM-DDTHH:MM:SS" from alerts.tsv field[0] and require recency <= max_age_s.
+static int alert_is_recent(const char *iso, double max_age_s) {
+    if (iso == NULL || strlen(iso) < 19) return 1;
+    struct tm tm;
+    memset(&tm, 0, sizeof tm);
+    if (sscanf(iso, "%d-%d-%dT%d:%d:%d", &tm.tm_year, &tm.tm_mon, &tm.tm_mday, &tm.tm_hour, &tm.tm_min, &tm.tm_sec) != 6) {
+        return 1;
+    }
+    tm.tm_year -= 1900;
+    tm.tm_mon -= 1;
+    tm.tm_isdst = -1;
+    const time_t t = mktime(&tm);
+    if (t == (time_t) -1) return 1;
+    const double age = difftime(time(NULL), t);
+    return age <= max_age_s;
+}
+
 // Shared turn scoring pipeline for .md turn files and read-only Artichoke cursor turns.
 static void score_turn_buf(const char *harness, const char *sess_name, const char *file, const char *role,
                            const unsigned char *buf, size_t len, int has_header, int sha_bad, int min_score, FILE *alerts, scan_out *o) {
@@ -1073,7 +1109,7 @@ static void score_turn_buf(const char *harness, const char *sess_name, const cha
         fprintf(alerts, "%s\t%s\t%s\t%s\t%s\t%d\t%d\t%s\t%lld\t%s\n", when, harness, sess_name, file, role, res.score, severity, ids,
                 res.offset < 0 ? -1LL : (long long) res.offset + (long long) head, vec);
         fflush(alerts); // alert on disk before turn marked seen
-        if (by_rules >= min_score || res.score >= 8 || d1_confirmed) {
+        if (is_taint_worthy(res.score, ids, d1_confirmed)) {
             xi_taint_mark(sess_name, res.score, ids);
         }
         bump(1, "alerts.%s.%s", harness, severity == 3 ? "high" : "medium");
@@ -1710,6 +1746,9 @@ static int check_alerts_taint(const char *sid, int *score_out, char *rules_out, 
             continue;
         }
         const int sc = atoi(field[5]);
+        if (!alert_is_recent(field[0], 86400.0) || !is_taint_worthy(sc, field[7], 0)) {
+            continue;
+        }
         if (sc >= best_score) {
             best_score = sc;
             snprintf(best_rules, sizeof best_rules, "%.127s", field[7]);
@@ -1748,7 +1787,7 @@ static void seed_taint_from_alerts(void) {
         free(akey);
         if (!is_acked) {
             const int sc = atoi(field[5]);
-            if (sc >= 8 || strcmp(field[7], "V602") != 0) {
+            if (alert_is_recent(field[0], 86400.0) && is_taint_worthy(sc, field[7], 0)) {
                 xi_taint_mark(field[2], sc, field[7]);
             }
         }
@@ -1898,7 +1937,7 @@ static void on_ipc_score(const char *sid, const char *role, const unsigned char 
                 fflush(af);
                 fclose(af);
             }
-            if (strcmp(role, "recall") != 0) {
+            if (strcmp(role, "recall") != 0 && is_taint_worthy(res.score, ids, 0)) {
                 xi_taint_mark(sid, res.score, ids);
             }
         }
@@ -3111,7 +3150,7 @@ static int cmd_hook(const char *session_arg, const char *event_arg, const char *
             }
             if (tainted) {
                 const char *mode   = getenv("XKSID_GATE_ACTION");
-                int         do_den = (sink_tier == XI_SINK_DENY);
+                int         do_den = (sink_tier == XI_SINK_DENY && (t_score >= SCORE_HIGH || rules_have_attack(t_rules)));
                 if (mode != NULL && strcmp(mode, "deny") == 0) do_den = 1;
                 else if (mode != NULL && strcmp(mode, "ask") == 0) do_den = 0;
                 const char *dec = do_den ? "deny" : "ask";
