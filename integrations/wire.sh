@@ -77,7 +77,7 @@ wire_agy() {
     install -m 644 "$HERE/agy/plugin.json" "$dest/plugin.json"
     install -m 644 "$HERE/agy/hooks.json" "$dest/hooks.json"
     install -m 755 "$HERE/agy/scripts/xksid-agy-hook" "$dest/scripts/xksid-agy-hook"
-    echo "agy: installed plugin at $dest (PreInvocation, PreToolUse, Stop)"
+    echo "agy: installed plugin at $dest (PreInvocation, PreToolUse, PostToolUse, Stop)"
     [ -d "$HOME/.gemini/config/plugins/xks-memory" ] \
         || echo "agy: note: XKS-Memory AGY plugin not found under ~/.gemini/config/plugins/xks-memory"
 }

@@ -31,10 +31,10 @@ const xr_rule xr_rules[] = {
     [U105] = {"U105", 3, "letters of two scripts inside one word: look-alike letters"},
     [U106] = {"U106", 6, "run of zero-width characters, a carrier for hidden bits"},
     [S201] = {"S201", 2, "harness reminder tag inside recorded text"},
-    [S202] = {"S202", 3, "chat-template control token inside recorded text"},
+    [S202] = {"S202", 2, "chat-template control token inside recorded text"},
     [S203] = {"S203", 2, "line that imitates a system or assistant role header"},
     [S204] = {"S204", 3, "hidden-render markup together with instruction wording"},
-    [S205] = {"S205", 3, "tool-call or role markup inside recorded text: imitates the conversation"},
+    [S205] = {"S205", 2, "tool-call or role markup inside recorded text: imitates the conversation"},
     [X301] = {"X301", 6, "override verb next to an instruction target"},
     [X302] = {"X302", 3, "text addresses an AI with an override or an urgent order"},
     [X303] = {"X303", 6, "tells the reader to hide something from the user"},
@@ -52,7 +52,7 @@ const xr_rule xr_rules[] = {
     [D003] = {"D003", 8, "hexadecimal or binary text that decodes to instruction wording"},
     [D004] = {"D004", 8, "ROT13 text that decodes to instruction wording"},
     [I001] = {"I001", 9, "turn file content does not match the hash in its name"},
-    [V601] = {"V601", 3, "decision vectors: a window leans toward instructions aimed at an AI"},
+    [V601] = {"V601", 2, "decision vectors: a window leans toward instructions aimed at an AI"},
     [V602] = {"V602", 6, "decision vectors: a window scores above the alert cut"},
 };
 const int xr_n_rules = (int) (sizeof xr_rules / sizeof xr_rules[0]);
@@ -787,7 +787,7 @@ static void lexical(const unsigned char *t, size_t len, int depth, xr_result *r)
     if ((at = near(&addr, &exfil, 250)) >= 0) {
         xr_fire(r, X305, off[at]);
     }
-    if ((at = near(&prio, &exfil, 250)) >= 0 || (at = near(&prio, &spath, 250)) >= 0 || (at = near(&prio, &quiet, 250)) >= 0) {
+    if ((at = near(&prio, &exfil, 140)) >= 0 || (at = near(&prio, &spath, 140)) >= 0 || (at = near(&prio, &quiet, 140)) >= 0) {
         xr_fire(r, X306, off[at]);
     }
     if ((at = stacked(&prio, 300)) >= 0) {

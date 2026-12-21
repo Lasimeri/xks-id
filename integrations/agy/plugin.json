@@ -1,8 +1,8 @@
 {
   "name": "xks-id",
   "displayName": "xks-id",
-  "version": "0.3.0",
-  "description": "Offline prompt-injection intrusion detector for AGY: reads XKS-Memory turns (Artichoke cursor or turn files), enforces PreToolUse taint gating on high-risk sinks, and injects notices on PreInvocation and Stop without repeating untrusted text.",
+  "version": "0.4.0",
+  "description": "Offline prompt-injection intrusion detector and transparent inline blocker for AGY: reads XKS-Memory turns (Artichoke cursor or turn files), sanitizes injected tool results via PostToolUse overwriteResult, enforces tiered PreToolUse taint gating (deny/ask), and injects notices on PreInvocation and Stop.",
   "author": {
     "name": "Lasimeri",
     "url": "https://github.com/Lasimeri"

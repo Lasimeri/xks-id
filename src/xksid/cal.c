@@ -45,9 +45,9 @@ int xc_levels(const xc_cal *c, double *cut, double *lean) {
     if (c->n < XC_MIN) {
         return 0;
     }
-    // The value at rank n/1000 from the top, plus a hair: that value itself stays below the cut.
-    *cut  = (double) c->sorted[c->n - 1 - c->n / 1000] + 1e-6;
-    *lean = (double) c->sorted[c->n - 1 - c->n / 50] + 1e-6;
+    // The value at rank n/XC_CUT_DIV from the top, plus a hair: that value itself stays below the cut.
+    *cut  = (double) c->sorted[c->n - 1 - c->n / XC_CUT_DIV] + 1e-6;
+    *lean = (double) c->sorted[c->n - 1 - c->n / XC_LEAN_DIV] + 1e-6;
     return 1;
 }
 

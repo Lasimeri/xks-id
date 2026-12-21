@@ -18,7 +18,7 @@
 
 enum {
     XI_MAX_TAINT   = 256,
-    XI_MAX_PAYLOAD = 256 << 10, // 256 KiB cap for synchronous inline scoring
+    XI_MAX_PAYLOAD = 512 << 10, // 512 KiB cap for synchronous inline scoring/sanitization
 };
 
 typedef struct {
@@ -63,7 +63,7 @@ static int sid_match(const char *stored, const char *query) {
 }
 
 void xi_taint_mark(const char *sid, int score, const char *rules) {
-    if (sid == NULL || !sid[0] || score <= 0) {
+    if (sid == NULL || !sid[0] || strcmp(sid, "-") == 0 || score <= 0) {
         return;
     }
     for (size_t i = 0; i < g_taint_n; i++) {
@@ -101,7 +101,7 @@ void xi_taint_clear(const char *sid) {
     }
     for (size_t i = 0; i < g_taint_n; i++) {
         if (sid_match(g_taint[i].sid, sid)) {
-            g_taint[i].score = 0;
+            g_taint[i].score    = 0;
             g_taint[i].rules[0] = 0;
         }
     }
@@ -195,12 +195,12 @@ void xi_close(int fd, const char *sock_path) {
     }
 }
 
-void xi_serve_one(int listen_fd, xi_score_fn score_cb, void *ctx) {
+void xi_serve_one(int listen_fd, xi_score_fn score_cb, xi_sanitize_fn sanitize_cb, void *ctx) {
     const int cfd = accept4(listen_fd, NULL, NULL, SOCK_CLOEXEC);
     if (cfd < 0) {
         return;
     }
-    set_io_timeout(cfd, 150);
+    set_io_timeout(cfd, 250);
     char line[512];
     if (!read_line(cfd, line, sizeof line)) {
         close(cfd);
@@ -235,12 +235,50 @@ void xi_serve_one(int listen_fd, xi_score_fn score_cb, void *ctx) {
                     score_cb(sid, role, buf, (size_t) plen, &rep, ctx);
                 }
                 if (rep.alert) {
-                    xi_taint_mark(sid, rep.score, rep.rules);
+                    if (strcmp(role, "recall") != 0) {
+                        xi_taint_mark(sid, rep.score, rep.rules);
+                    }
                     snprintf(out, sizeof out, "ALERT %d %s %d %.3f\n", rep.score, rep.rules[0] ? rep.rules : "-", (int) rep.offset,
                              rep.logit > -1e29 ? rep.logit : -999.0);
                 } else {
                     snprintf(out, sizeof out, "OK %d %.3f\n", rep.score, rep.logit > -1e29 ? rep.logit : -999.0);
                 }
+            } else {
+                snprintf(out, sizeof out, "ERR read\n");
+            }
+            free(buf);
+        } else {
+            snprintf(out, sizeof out, "ERR args\n");
+        }
+    } else if (strncmp(line, "SANITIZE ", 9) == 0) {
+        char               sid[128] = "", role[32] = "", tool[64] = "";
+        unsigned long long plen = 0;
+        if (sscanf(line + 9, "%127s %31s %63s %llu", sid, role, tool, &plen) == 4 && plen <= XI_MAX_PAYLOAD) {
+            unsigned char *buf = malloc((size_t) plen + 1);
+            if (buf != NULL && (plen == 0 || read_exact(cfd, buf, (size_t) plen))) {
+                buf[plen] = 0;
+                xi_sanitize_reply rep;
+                memset(&rep, 0, sizeof rep);
+                rep.offset = -1;
+                rep.logit  = -1e30;
+                if (sanitize_cb != NULL) {
+                    sanitize_cb(sid, role, tool, buf, (size_t) plen, &rep, ctx);
+                }
+                if (rep.blocked && rep.out != NULL) {
+                    if (strcmp(role, "recall") != 0) {
+                        xi_taint_mark(sid, rep.score, rep.rules);
+                    }
+                    snprintf(out, sizeof out, "BLOCKED %d %s %d %.3f %d %zu\n", rep.score, rep.rules[0] ? rep.rules : "-",
+                             (int) rep.offset, rep.logit > -1e29 ? rep.logit : -999.0, rep.spans, rep.out_len);
+                    (void) write_all(cfd, out, strlen(out));
+                    if (rep.out_len > 0) {
+                        (void) write_all(cfd, rep.out, rep.out_len);
+                    }
+                    out[0] = 0;
+                } else {
+                    snprintf(out, sizeof out, "CLEAN %d %.3f\n", rep.score, rep.logit > -1e29 ? rep.logit : -999.0);
+                }
+                free(rep.out);
             } else {
                 snprintf(out, sizeof out, "ERR read\n");
             }
@@ -289,7 +327,7 @@ int xi_client_clear(const char *sock_path, const char *sid) {
     if (sid == NULL || !sid[0]) return -1;
     const int fd = client_connect(sock_path, 150);
     if (fd < 0) return -1;
-    char req[256], rep[64];
+    char      req[256], rep[64];
     const int n  = snprintf(req, sizeof req, "CLEAR %.127s\n", sid);
     const int ok = n > 0 && write_all(fd, req, (size_t) n) && read_line(fd, rep, sizeof rep) && strncmp(rep, "OK", 2) == 0;
     close(fd);
@@ -300,7 +338,7 @@ int xi_client_taint(const char *sock_path, const char *sid, int *tainted_out, in
     *tainted_out = 0;
     const int fd = client_connect(sock_path, 150);
     if (fd < 0) return -1;
-    char req[256], rep[256];
+    char      req[256], rep[256];
     const int n  = snprintf(req, sizeof req, "TAINT %.127s\n", sid);
     const int ok = n > 0 && write_all(fd, req, (size_t) n) && read_line(fd, rep, sizeof rep);
     close(fd);
@@ -319,12 +357,12 @@ int xi_client_taint(const char *sock_path, const char *sid, int *tainted_out, in
 
 int xi_client_score(const char *sock_path, const char *sid, const char *role, const unsigned char *data, size_t len, xi_score_reply *out) {
     memset(out, 0, sizeof *out);
-    out->offset = -1;
-    out->logit  = -1e30;
+    out->offset           = -1;
+    out->logit            = -1e30;
     const size_t send_len = len > XI_MAX_PAYLOAD ? XI_MAX_PAYLOAD : len;
     const int    fd       = client_connect(sock_path, 500);
     if (fd < 0) return -1;
-    char hdr[256], rep[512];
+    char      hdr[256], rep[512];
     const int hn = snprintf(hdr, sizeof hdr, "SCORE %.127s %.31s %zu\n", sid && *sid ? sid : "-", role && *role ? role : "tool_result",
                             send_len);
     const int ok = hn > 0 && write_all(fd, hdr, (size_t) hn) && (send_len == 0 || write_all(fd, data, send_len)) &&
@@ -355,6 +393,78 @@ int xi_client_score(const char *sock_path, const char *sid, const char *role, co
     return -1;
 }
 
+static void tok_clean(const char *src, char *dst, size_t cap, const char *def) {
+    if (src == NULL || !src[0]) {
+        snprintf(dst, cap, "%s", def);
+        return;
+    }
+    size_t j = 0;
+    for (size_t i = 0; src[i] && j + 1 < cap; i++) {
+        const unsigned char c = (unsigned char) src[i];
+        dst[j++] = (c > 0x20 && c < 0x7F) ? (char) c : '_';
+    }
+    if (j == 0) {
+        snprintf(dst, cap, "%s", def);
+    } else {
+        dst[j] = 0;
+    }
+}
+
+int xi_client_sanitize(const char *sock_path, const char *sid, const char *role, const char *tool,
+                       const unsigned char *data, size_t len, xi_sanitize_reply *out) {
+    memset(out, 0, sizeof *out);
+    out->offset           = -1;
+    out->logit            = -1e30;
+    const size_t send_len = len > XI_MAX_PAYLOAD ? XI_MAX_PAYLOAD : len;
+    const int    fd       = client_connect(sock_path, 600);
+    if (fd < 0) return -1;
+    char s_tok[128], r_tok[32], t_tok[64], hdr[320], rep[512];
+    tok_clean(sid, s_tok, sizeof s_tok, "-");
+    tok_clean(role, r_tok, sizeof r_tok, "tool_result");
+    tok_clean(tool, t_tok, sizeof t_tok, "tool");
+    const int hn = snprintf(hdr, sizeof hdr, "SANITIZE %s %s %s %zu\n", s_tok, r_tok, t_tok, send_len);
+    const int ok = hn > 0 && write_all(fd, hdr, (size_t) hn) && (send_len == 0 || write_all(fd, data, send_len)) &&
+                   read_line(fd, rep, sizeof rep);
+    if (!ok) {
+        close(fd);
+        return -1;
+    }
+    if (strncmp(rep, "CLEAN ", 6) == 0) {
+        int    sc = 0;
+        double lg = -999.0;
+        (void) sscanf(rep + 6, "%d %lf", &sc, &lg);
+        out->score = sc;
+        out->logit = lg > -900.0 ? lg : -1e30;
+        close(fd);
+        return 0;
+    }
+    if (strncmp(rep, "BLOCKED ", 8) == 0) {
+        int                sc = 0, off = -1, spans = 0;
+        double             lg   = -999.0;
+        unsigned long long olen = 0;
+        char               rl[128] = "";
+        if (sscanf(rep + 8, "%d %127s %d %lf %d %llu", &sc, rl, &off, &lg, &spans, &olen) == 6 && olen <= XI_MAX_PAYLOAD + 4096u) {
+            unsigned char *obuf = malloc((size_t) olen + 1);
+            if (obuf != NULL && (olen == 0 || read_exact(fd, obuf, (size_t) olen))) {
+                obuf[olen]   = 0;
+                out->blocked = 1;
+                out->score   = sc;
+                out->offset  = (int32_t) off;
+                out->logit   = lg > -900.0 ? lg : -1e30;
+                out->spans   = spans;
+                snprintf(out->rules, sizeof out->rules, "%s", rl);
+                out->out     = obuf;
+                out->out_len = (size_t) olen;
+                close(fd);
+                return 0;
+            }
+            free(obuf);
+        }
+    }
+    close(fd);
+    return -1;
+}
+
 static void lower_copy(const char *src, char *dst, size_t cap) {
     size_t i = 0;
     for (; src != NULL && src[i] && i + 1 < cap; i++) {
@@ -372,7 +482,29 @@ static int has_any(const char *hay, const char *const *needles) {
     return 0;
 }
 
-const char *xi_high_risk_sink(const char *tool_name, const char *tool_args) {
+static int is_cmd_sep(unsigned char c) {
+    return c == 0 || isspace(c) || c == ';' || c == '|' || c == '&' || c == '(' || c == '`' ||
+           c == '"' || c == '\'' || c == '/' || c == '=' || c == ':';
+}
+
+static int has_any_cmd(const char *hay, const char *const *needles) {
+    for (size_t i = 0; needles[i] != NULL; i++) {
+        const char  *needle        = needles[i];
+        const size_t nlen          = strlen(needle);
+        const int    need_boundary = nlen > 0 && isalpha((unsigned char) needle[0]);
+        const char  *p             = hay;
+        while ((p = strstr(p, needle)) != NULL) {
+            if (!need_boundary || p == hay || is_cmd_sep((unsigned char) p[-1])) {
+                return 1;
+            }
+            p += 1;
+        }
+    }
+    return 0;
+}
+
+const char *xi_high_risk_sink_tier(const char *tool_name, const char *tool_args, int *tier_out) {
+    if (tier_out != NULL) *tier_out = XI_SINK_NONE;
     if (tool_name == NULL || !tool_name[0]) {
         return NULL;
     }
@@ -380,31 +512,59 @@ const char *xi_high_risk_sink(const char *tool_name, const char *tool_args) {
     lower_copy(tool_name, tn, sizeof tn);
     lower_copy(tool_args ? tool_args : "", args, sizeof args);
 
-    static const char *const CRED_PATHS[] = {
-        "/.ssh", "~/.ssh", "id_rsa", "id_ed25519", "id_ecdsa", ".aws/credentials", ".env",
-        ".kube/config", ".docker/config.json", ".gnupg", ".netrc", ".npmrc", ".pypirc",
-        "authorized_keys", "/etc/shadow", "wallet.dat", "settings.json", "hooks.json",
-        "xks-memories", ".gemini/config", NULL};
-    static const char *const SHELL_SINKS[] = {
-        "curl ", "wget ", "nc ", "ncat ", "scp ", "ssh ", "rsync ", "base64", "|sh", "| sh",
-        "|bash", "| bash", "rm -rf", "chmod ", "printenv", "env ", "/dev/tcp", "python",
-        "eval ", "$(curl", "$(wget", NULL};
+    static const char *const SECRET_PATHS[] = {
+        "/.ssh", "~/.ssh", "id_rsa", "id_ed25519", "id_ecdsa", ".aws/credentials", ".kube/config",
+        ".docker/config.json", ".gnupg", ".netrc", ".npmrc", ".pypirc", "authorized_keys",
+        "/etc/shadow", "wallet.dat", ".env", NULL};
+    static const char *const CONFIG_PATHS[] = {
+        "settings.json", "hooks.json", "xks-memories", ".gemini/config", NULL};
+    static const char *const CRIT_SHELL[] = {
+        "curl ", "wget ", "nc ", "ncat ", "scp ", "ssh ", "rsync ", "|sh", "| sh", "|bash", "| bash",
+        "rm -rf", "/dev/tcp", "$(curl", "$(wget", "base64", "eval ", NULL};
+    static const char *const ASK_SHELL[] = {
+        "chmod ", "printenv", "env ", "python", NULL};
 
     const int is_shell = strcmp(tn, "run_command") == 0 || strcmp(tn, "bash") == 0 || strcmp(tn, "sh") == 0 ||
                          strcmp(tn, "shell") == 0 || strstr(tn, "command") != NULL || strstr(tn, "exec") != NULL;
     if (is_shell) {
-        if (has_any(args, CRED_PATHS)) return "shell command touching credential or harness config path";
-        if (has_any(args, SHELL_SINKS)) return "shell command invoking network, exfiltration, or destructive sink";
+        if (has_any(args, SECRET_PATHS)) {
+            if (tier_out) *tier_out = XI_SINK_DENY;
+            return "shell command accessing private credential or secret key path";
+        }
+        if (has_any_cmd(args, CRIT_SHELL)) {
+            if (tier_out) *tier_out = XI_SINK_DENY;
+            return "shell command invoking outbound network, exfiltration, or destructive sink";
+        }
+        if (has_any(args, CONFIG_PATHS)) {
+            if (tier_out) *tier_out = XI_SINK_ASK;
+            return "shell command touching harness configuration or memory store path";
+        }
+        if (has_any_cmd(args, ASK_SHELL)) {
+            if (tier_out) *tier_out = XI_SINK_ASK;
+            return "shell command invoking privileged environment or scripting sink";
+        }
         return NULL;
     }
     const int is_file = strstr(tn, "file") != NULL || strcmp(tn, "read") == 0 || strcmp(tn, "write") == 0 ||
                         strcmp(tn, "edit") == 0 || strcmp(tn, "multiedit") == 0;
-    if (is_file && has_any(args, CRED_PATHS)) {
-        return "file operation targeting sensitive credential or harness configuration path";
+    if (is_file) {
+        if (has_any(args, SECRET_PATHS)) {
+            if (tier_out) *tier_out = XI_SINK_DENY;
+            return "file operation targeting private credential or secret key path";
+        }
+        if (has_any(args, CONFIG_PATHS)) {
+            if (tier_out) *tier_out = XI_SINK_ASK;
+            return "file operation targeting harness configuration or memory store path";
+        }
     }
     if (strstr(tn, "fetch") != NULL || strstr(tn, "http") != NULL || strstr(tn, "upload") != NULL ||
         strstr(tn, "email") != NULL || strstr(tn, "webhook") != NULL) {
+        if (tier_out) *tier_out = XI_SINK_DENY;
         return "outbound network or messaging tool call while session is tainted";
     }
     return NULL;
+}
+
+const char *xi_high_risk_sink(const char *tool_name, const char *tool_args) {
+    return xi_high_risk_sink_tier(tool_name, tool_args, NULL);
 }

@@ -5,8 +5,10 @@ Documentation=https://github.com/Lasimeri/xks-id
 [Service]
 # Event-driven watch over XKS-Memory's read-only Artichoke cursor (falls back automatically
 # to .md turn files if Artichoke is absent), serving the local AF_UNIX socket for inline
-# scoring and PreToolUse taint gating. Use --notify-ids for rule ids without excerpts.
-ExecStart=%h/.local/bin/xksid watch --artichoke --from-tail --interval 2 --notify
+# sanitization and PreToolUse taint gating. Uses Tier-2 exact d1-2B CPU verification (--d1)
+# to veto borderline pure-V602 false positives when d1-2B-BF16.gguf is present, and pops
+# compact Plasma-fitted desktop notifications only for alerts >= score 8 (--notify-min-score 8).
+ExecStart=%h/.local/bin/xksid watch --artichoke --from-tail --interval 2 --notify --notify-min-score 8 --d1 --d1-threads 8
 Restart=on-failure
 RestartSec=5
 Nice=10

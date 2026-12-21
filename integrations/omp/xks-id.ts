@@ -1,19 +1,16 @@
 /**
- * xks-id for omp: tells the model which recorded turns of its own session were flagged as
- * possible prompt injection, so it can correct itself. It detects nothing: the xksid engine
- * does that from the turn files XKS-Memory records. This extension only asks xksid for the
- * alerts of the session that the model has not been told about yet.
+ * xks-id for omp: transparent inline prompt-injection interception and session notices.
  *
  * Install: "make hook-omp" (default profile) or "make hook-omp OMP_PROFILE=NAME". By hand: copy
  * (or link) this file to ~/.omp/agent/hooks/pre/xks-id.ts (default profile) or
  * ~/.omp/profiles/<name>/agent/hooks/pre/ (named profile). Needs the xksid binary: $XKSID_BIN,
  * ~/.local/bin/xksid, or xksid on PATH.
  *
- * Event (omp extension API):
- *   before_agent_start  "xksid hook --session ID" prints a notice when there are new alerts;
- *                       it is returned as a persisted message, shown to the user as well.
- * The notice names turns, scores and rules. It never carries the flagged text.
- * Environment: XKSID_OMP_DISABLE=1 turns it off; XKSID_STATE as for the CLI.
+ * Events (omp extension API):
+ *   tool_result         runs "xksid sanitize" inline over tool output; neutralizes confirmed
+ *                       injection spans cleanly while leaving clean output untouched.
+ *   before_agent_start  runs "xksid hook --session ID" for any undelivered session alerts.
+ * Environment: XKSID_OMP_DISABLE=1 turns it off; XKSID_INLINE_BLOCK=0 disables inline redaction.
  */
 import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
@@ -46,6 +43,43 @@ function sessionId(ctx: any): string {
 
 export default function xksId(pi: any) {
   if (!BIN) return;
+
+  pi.on("tool_result", (event: any, ctx: any) => {
+    if (process.env.XKSID_INLINE_BLOCK === "0") return;
+    const session = sessionId(ctx);
+    const toolName = typeof event?.toolName === "string" ? event.toolName : "tool";
+    const rawContent = event?.content;
+    if (typeof rawContent === "string" && rawContent.length > 0) {
+      const r = spawnSync(
+        BIN,
+        ["sanitize", "--session", session || "-", "--role", "tool_result", "--tool", toolName],
+        { input: rawContent, encoding: "utf8", timeout: 3000 },
+      );
+      if (r.status === 1 && typeof r.stdout === "string" && r.stdout.length > 0) {
+        return { content: r.stdout };
+      }
+    } else if (Array.isArray(rawContent)) {
+      let changed = false;
+      const next = rawContent.map((part: any) => {
+        if (part && part.type === "text" && typeof part.text === "string" && part.text.length > 0) {
+          const r = spawnSync(
+            BIN,
+            ["sanitize", "--session", session || "-", "--role", "tool_result", "--tool", toolName],
+            { input: part.text, encoding: "utf8", timeout: 3000 },
+          );
+          if (r.status === 1 && typeof r.stdout === "string" && r.stdout.length > 0) {
+            changed = true;
+            return { ...part, text: r.stdout };
+          }
+        }
+        return part;
+      });
+      if (changed) {
+        return { content: next };
+      }
+    }
+    return;
+  });
 
   pi.on("before_agent_start", (_event: any, ctx: any) => {
     const session = sessionId(ctx);

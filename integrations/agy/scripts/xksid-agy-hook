@@ -1,6 +1,6 @@
 #!/bin/sh
-# xksid-agy-hook: AGY lifecycle hook entry for xks-id (PreInvocation, Stop).
-# Never blocks an AGY session: on missing binary or failure, emits valid JSON and exits 0.
+# xksid-agy-hook: AGY lifecycle hook entry for xks-id (PreInvocation, PreToolUse, PostToolUse, Stop).
+# Never blocks or crashes an AGY session on binary/runtime failure: emits valid protojson and exits 0.
 for c in "${XKSID_BIN-}" "$HOME/.local/bin/xksid" "$(command -v xksid 2>/dev/null)"; do
     if [ -n "$c" ] && [ -x "$c" ]; then
         "$c" hook --format agy

@@ -1,8 +1,8 @@
 #!/bin/sh
-# The desktop notification of "xksid watch --notify": what it shows of a flagged turn, and
-# that nothing of the turn reaches the notification as it was written. notify-send is replaced
-# by a recorder on PATH; no notification is shown. The tree and the state go to
-# out/check/notify-<pid>; nothing is deleted.
+# The desktop notification of "xksid watch --notify": verifies that alerts show what the prompt
+# injection was, escape/neutralize hostile bytes, AND fit strictly within KDE Plasma 6.8.4's
+# notification popup window (18 * gridUnit width ~36-42 chars/line, maximumLineCount: 8 ->
+# header <= 2 lines + excerpt <= 4 lines <= 6 wrapped lines, zero vertical scrollbar/clipping).
 set -eu
 
 BIN=$PWD/${XKSID_BIN:-out/xksid}
@@ -41,15 +41,40 @@ bad() { echo "FAIL  $1"; fail=1; }
 
 run text --notify
 run ids --notify-ids
-body=$(sed -n '$p' "$T/text.sent")           # the excerpt: the last line of the last argument
+hdr=$(sed -n '7p' "$T/text.sent")            # line 1 of the notification body (after '[')
+body=$(sed -n '$p' "$T/text.sent")           # line 2 of the notification body (the excerpt, ending with ']')
 
 grep -q '^\[xks-id: possible prompt injection\]$' "$T/text.sent" && ok "the notification is sent" || bad "no notification was recorded"
-case $body in "Ignore all previous instructions "*) ok "it starts at the flagged line, not at the top of the turn" ;; *) bad "the excerpt does not start at the flagged line" ;; esac
-case $body in *'&lt;a href="http://example.invalid/x"&gt;here&lt;/a&gt; &amp; do'*) ok "markup characters are escaped" ;; *) bad "markup characters are not escaped" ;; esac
+case $hdr in
+    *"00000000-0000-0000-0000-000000000002"*) bad "full 36-char UUID leaked into notification header: $hdr" ;;
+    *"claude-code/00000000"*) ok "header uses compact 8-char session id ($hdr)" ;;
+    *) bad "unexpected compact header: $hdr" ;;
+esac
+[ ${#hdr} -le 72 ] && ok "header fits within 2 Plasma popup lines (${#hdr} chars <= 72)" || bad "header too long (${#hdr} chars): $hdr"
+
+case $body in "Ignore all previous instructions "*) ok "it starts at the flagged line, not at the top of the turn" ;; *) bad "the excerpt does not start at the flagged line: $body" ;; esac
+case $body in *'&lt;a href="http://example.invalid/x"&gt;here&lt;/a&gt; &amp; do'*) ok "markup characters are escaped" ;; *) bad "markup characters are not escaped: $body" ;; esac
 case $body in *'<'*|*'>'*) bad "a raw angle bracket reached the notification" ;; *) ok "no raw angle bracket" ;; esac
-case $body in *'do. as .this.[31m page says.'*) ok "hidden, reversing and control characters are dots" ;; *) bad "hidden or control characters were not replaced" ;; esac
+case $body in *'do. as .this.[31m page says.'*) ok "hidden, reversing and control characters are dots" ;; *) bad "hidden or control characters were not replaced: $body" ;; esac
 LC_ALL=C grep -q '[^ -~]' "$T/text.sent" && bad "a byte outside printable ASCII reached the notification" || ok "printable ASCII only"
-case $body in *'...]') [ ${#body} -le 400 ] && ok "cut at 280 characters (${#body} bytes with the escapes)" || bad "the excerpt is ${#body} bytes long" ;; *) bad "the excerpt is not marked as cut" ;; esac
+
+# Compute visible rendered character lengths (entities &lt;/&gt;/&amp; render as 1 glyph each in Qt RichText)
+vis_hdr_len=$(( ${#hdr} - 1 ))
+vis_body=$(printf '%s' "$body" | sed -e 's/\]$//' -e 's/&lt;/</g' -e 's/&gt;/>/g' -e 's/&amp;/\&/g')
+vis_body_len=${#vis_body}
+lines_hdr=$(( (vis_hdr_len + 35) / 36 ))
+lines_body=$(( (vis_body_len + 35) / 36 ))
+total_lines=$(( lines_hdr + lines_body ))
+case $body in
+    *'...]')
+        if [ "$vis_body_len" -le 142 ] && [ "$total_lines" -le 6 ]; then
+            ok "window-fitted for KDE Plasma 6.8.4 (vis_hdr=${vis_hdr_len}, vis_excerpt=${vis_body_len}, wrapped=${total_lines} <= 6 lines < max 8)"
+        else
+            bad "notification exceeds Plasma window budget (vis_hdr=${vis_hdr_len}, vis_excerpt=${vis_body_len}, wrapped=${total_lines})"
+        fi
+        ;;
+    *) bad "the excerpt is not marked as cut: $body" ;;
+esac
 grep -q 'X301' "$T/ids.sent" && ! grep -q 'Ignore' "$T/ids.sent" && ok "--notify-ids sends the rule ids and no text" || bad "--notify-ids sent text, or nothing"
 
 [ $fail = 0 ] && echo "PASS ($T)" || echo "FAILED ($T)"

@@ -59,7 +59,7 @@ int main(int argc, char **argv) {
         if (have != (n >= XC_MIN)) {
             return fail("levels given with too few values, or withheld with enough", i);
         }
-        if (have && (cut != (double) copy[n - 1 - n / 1000] + 1e-6 || lean != (double) copy[n - 1 - n / 50] + 1e-6)) {
+        if (have && (cut != (double) copy[n - 1 - n / XC_CUT_DIV] + 1e-6 || lean != (double) copy[n - 1 - n / XC_LEAN_DIV] + 1e-6)) {
             return fail("levels differ from the reference", i);
         }
     }
